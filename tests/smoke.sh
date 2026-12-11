@@ -522,8 +522,8 @@ with open(sys.argv[1], "r") as fh:
     data = json.load(fh)
 if not isinstance(data, dict):
     sys.exit("top-level JSON is not an object")
-if data.get("version") != "1.1.0":
-    sys.exit("version is not \"1.1.0\": %r" % (data.get("version"),))
+if data.get("version") != "1.1.1":
+    sys.exit("version is not \"1.1.1\": %r" % (data.get("version"),))
 if data.get("offline") is not True:
     sys.exit("offline is not true: %r" % (data.get("offline"),))
 if not isinstance(data.get("libraries"), list):
