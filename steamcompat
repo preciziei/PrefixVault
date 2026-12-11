@@ -1,0 +1,915 @@
+#!/usr/bin/env bash
+# steamcompat — list and manage Steam compatdata (Proton prefixes) by game name.
+# Portable to bash 3.2 (macOS /bin/bash) and bash on Linux.
+# Avoids GNU-only tools: no grep -P, sed -r, readlink -f, or realpath -m.
+
+set -u
+set -o pipefail
+unset CDPATH
+
+VERSION="1.0.0"
+API_URL="https://store.steampowered.com/api/appdetails?appids="
+
+DIR=""
+OFFLINE=0
+YES=0
+SIZES=0
+CMD=""
+POSITIONAL=()
+API_WARNED=0
+COMPAT_DIR=""
+STEAMAPPS_DIR=""
+LINK_DIR=""
+
+die() {
+  printf 'steamcompat: %s\n' "$1" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: steamcompat [options] [<command>] [args]
+
+Manage Steam compatdata (Proton prefixes) with real game names.
+
+Commands:
+  list                 List prefixes (default; does not change anything)
+  link                 List prefixes and create named symlinks
+  find QUERY           Match a partial game name or App ID
+  path QUERY           Print one prefix path
+  open QUERY           Open one prefix in the file manager
+  size [QUERY]         Show disk usage, largest first
+  orphans              Prefixes whose game is not installed here
+  backup QUERY [DEST]  Archive one prefix as a tar.gz
+  remove QUERY         Delete one prefix (asks first)
+  doctor               Check paths and dependencies
+  cache clear          Delete the cached Steam names
+
+Options:
+  -d, --dir PATH       Compatdata directory (overrides auto-detect)
+  --offline            Do not contact the Steam Store API
+  -s, --sizes          Add a size column to list and link
+  -y, --yes            Delete without typing the App ID
+  -h, --help           Show this help
+  -V, --version        Print version
+
+An exact App ID match wins over partial matches. Names are read from
+appmanifest_APPID.acf, then the local cache, then the Steam Store API.
+
+Environment:
+  STEAMCOMPAT_DIR      Default compatdata directory
+  XDG_CACHE_HOME       Cache root (default: ~/.cache)
+EOF
+}
+
+cache_file() {
+  local root
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    root="$XDG_CACHE_HOME"
+  elif [ -n "${HOME:-}" ]; then
+    root="${HOME}/.cache"
+  else
+    die "cannot locate a cache directory; set HOME or XDG_CACHE_HOME"
+  fi
+  printf '%s/steamcompat/names.tsv\n' "$root"
+}
+
+cache_get() {
+  local id="$1" file name
+  file=$(cache_file)
+  [ -f "$file" ] || return 1
+  name=$(awk -F '\t' -v id="$id" '
+    $1 == id && index($0, "\t") > 0 {
+      print substr($0, index($0, "\t") + 1)
+      exit
+    }
+  ' "$file") || return 1
+  [ -n "$name" ] || return 1
+  printf '%s' "$name"
+}
+
+cache_put() {
+  local id="$1" name="$2" file dir tmp
+  [ -n "$id" ] || return 1
+  [ -n "$name" ] || return 1
+  name=$(printf '%s' "$name" | tr -d '\t\r\n')
+  [ -n "$name" ] || return 1
+  file=$(cache_file)
+  dir=$(dirname "$file")
+  mkdir -p "$dir" || return 1
+  tmp=$(mktemp "${dir}/names.XXXXXX") || return 1
+  if [ -f "$file" ]; then
+    awk -F '\t' -v id="$id" '$1 != id { print }' "$file" > "$tmp" || true
+  fi
+  printf '%s\t%s\n' "$id" "$name" >> "$tmp"
+  mv -f "$tmp" "$file"
+}
+
+manifest_name() {
+  local manifest="$1" name
+  [ -f "$manifest" ] || return 1
+  # First "name" field. BSD and GNU sed both accept this basic regular expression.
+  name=$(sed -n 's/^[[:space:]]*"name"[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest") || return 1
+  name=${name%%$'\n'*}
+  [ -n "$name" ] || return 1
+  printf '%s' "$name"
+}
+
+is_nonsteam_id() {
+  awk -v id="$1" 'BEGIN { exit !(id+0 > 2000000000) }'
+}
+
+fallback_name() {
+  local id="$1"
+  if [ "$id" = "0" ]; then
+    printf '%s' "Steam Shared Prefix"
+  elif is_nonsteam_id "$id"; then
+    printf '%s' "Non-Steam Shortcut"
+  else
+    printf '%s' "Unknown App"
+  fi
+}
+
+warn_missing_api_tools() {
+  [ "$API_WARNED" -eq 0 ] || return 0
+  API_WARNED=1
+  if ! command -v curl >/dev/null 2>&1; then
+    printf 'steamcompat: curl is not installed; skipping Steam API lookups\n' >&2
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    printf 'steamcompat: jq is not installed; skipping Steam API lookups\n' >&2
+  fi
+}
+
+fetch_api_name() {
+  local id="$1" response name
+  if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    warn_missing_api_tools
+    return 1
+  fi
+  response=$(curl -fsS --max-time 15 -A "steamcompat/${VERSION}" \
+    "${API_URL}${id}" 2>/dev/null) || return 1
+  name=$(printf '%s' "$response" | jq -r --arg id "$id" '.[$id].data.name // empty' 2>/dev/null) || return 1
+  if [ -z "$name" ] || [ "$name" = "null" ]; then
+    return 1
+  fi
+  printf '%s' "$name"
+}
+
+resolve_name() {
+  local id="$1" name manifest
+  manifest="${STEAMAPPS_DIR}/appmanifest_${id}.acf"
+  if [ -f "$manifest" ]; then
+    name=$(manifest_name "$manifest" || true)
+    if [ -n "$name" ]; then
+      printf '%s' "$name"
+      return 0
+    fi
+  fi
+  name=$(cache_get "$id" || true)
+  if [ -n "$name" ]; then
+    printf '%s' "$name"
+    return 0
+  fi
+  if [ "$OFFLINE" -eq 0 ]; then
+    if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+      name=$(fetch_api_name "$id" || true)
+      sleep 0.3
+      if [ -n "$name" ]; then
+        cache_put "$id" "$name" || printf 'steamcompat: could not update the name cache\n' >&2
+        printf '%s' "$name"
+        return 0
+      fi
+    else
+      warn_missing_api_tools
+    fi
+  fi
+  fallback_name "$id"
+}
+
+sanitize_name() {
+  local s
+  s=$(printf '%s' "$1" | tr '/' '-' | tr -d ':\n\r')
+  case "$s" in
+    ""|.|..) s="unnamed" ;;
+  esac
+  printf '%s' "$s"
+}
+
+archive_stem() {
+  local s
+  s=$(sanitize_name "$1")
+  s=$(printf '%s' "$s" | tr ' ' '_' | tr -cd '[:alnum:]_.()-')
+  [ -n "$s" ] || s="prefix"
+  printf '%s' "$s"
+}
+
+human_kb() {
+  local kb="${1:-0}"
+  case "$kb" in
+    ''|*[!0-9]*) kb=0 ;;
+  esac
+  awk -v k="$kb" 'BEGIN {
+    if (k+0 >= 1048576) printf "%.1fG", k/1048576
+    else if (k+0 >= 1024) printf "%.1fM", k/1024
+    else printf "%dK", k
+  }'
+}
+
+prefix_kb() {
+  local id="$1" kb
+  kb=$(du -sk "${COMPAT_DIR}/${id}" 2>/dev/null | awk '{ print $1; exit }') || true
+  case "${kb:-}" in
+    ''|*[!0-9]*) kb=0 ;;
+  esac
+  printf '%s' "$kb"
+}
+
+count_prefixes() {
+  local dir="$1" n=0 entry base
+  if [ ! -d "$dir" ]; then
+    printf '0'
+    return 0
+  fi
+  for entry in "$dir"/*; do
+    [ -d "$entry" ] || continue
+    base=$(basename "$entry")
+    if [[ "$base" =~ ^[0-9]+$ ]]; then
+      n=$((n + 1))
+    fi
+  done
+  printf '%s' "$n"
+}
+
+portable_realpath() {
+  local target="$1" dir base resolved
+  if [ -d "$target" ]; then
+    resolved=$(cd "$target" && pwd -P) || return 1
+    printf '%s\n' "$resolved"
+    return 0
+  fi
+  if [ -e "$target" ]; then
+    dir=$(dirname "$target")
+    base=$(basename "$target")
+    resolved=$(cd "$dir" && pwd -P) || return 1
+    printf '%s/%s\n' "$resolved" "$base"
+    return 0
+  fi
+  return 1
+}
+
+base_candidates() {
+  [ -n "${HOME:-}" ] || return 0
+  printf '%s\n' \
+    "${HOME}/.steam/steam/steamapps/compatdata" \
+    "${HOME}/.steam/root/steamapps/compatdata" \
+    "${HOME}/.local/share/Steam/steamapps/compatdata" \
+    "${HOME}/.steam/debian-installation/steamapps/compatdata" \
+    "${HOME}/snap/steam/common/.steam/steam/steamapps/compatdata" \
+    "${HOME}/snap/steam/common/.local/share/Steam/steamapps/compatdata" \
+    "${HOME}/.var/app/com.valvesoftware.Steam/data/Steam/steamapps/compatdata" \
+    "${HOME}/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/compatdata" \
+    "${HOME}/Library/Application Support/Steam/steamapps/compatdata"
+}
+
+vdf_compat_dirs() {
+  local steamapps="$1" vdf path
+  vdf="${steamapps}/libraryfolders.vdf"
+  [ -f "$vdf" ] || return 0
+  while IFS= read -r path || [ -n "$path" ]; do
+    [ -n "$path" ] || continue
+    path=$(printf '%s' "$path" | tr -d '\r' | sed 's/\\\\/\\/g')
+    [ -n "$path" ] || continue
+    printf '%s/steamapps/compatdata\n' "$path"
+  done < <(sed -n 's/.*"path"[[:space:]]*"\([^"]*\)".*/\1/p' "$vdf")
+}
+
+all_candidates() {
+  local c
+  while IFS= read -r c || [ -n "$c" ]; do
+    [ -n "$c" ] || continue
+    printf '%s\n' "$c"
+    vdf_compat_dirs "$(dirname "$c")"
+  done < <(base_candidates) | awk 'NF && !seen[$0]++'
+}
+
+detect_compat_dir() {
+  local c best="" best_n=-1 n
+  while IFS= read -r c || [ -n "$c" ]; do
+    [ -n "$c" ] || continue
+    [ -d "$c" ] || continue
+    n=$(count_prefixes "$c")
+    if [ "$n" -gt "$best_n" ]; then
+      best_n=$n
+      best=$c
+    fi
+  done < <(all_candidates)
+  [ -n "$best" ] || return 1
+  portable_realpath "$best"
+}
+
+try_resolve_compat() {
+  local chosen=""
+  COMPAT_DIR=""
+  STEAMAPPS_DIR=""
+  LINK_DIR=""
+  if [ -n "$DIR" ]; then
+    chosen="$DIR"
+  elif [ -n "${STEAMCOMPAT_DIR:-}" ]; then
+    chosen="$STEAMCOMPAT_DIR"
+  else
+    chosen=$(detect_compat_dir || true)
+  fi
+  if [ -z "$chosen" ] || [ ! -d "$chosen" ]; then
+    return 1
+  fi
+  COMPAT_DIR=$(portable_realpath "$chosen") || return 1
+  if [ "$COMPAT_DIR" = "/" ]; then
+    COMPAT_DIR=""
+    return 1
+  fi
+  STEAMAPPS_DIR=$(dirname "$COMPAT_DIR")
+  if [ "$STEAMAPPS_DIR" = "/" ]; then
+    COMPAT_DIR=""
+    return 1
+  fi
+  LINK_DIR="${STEAMAPPS_DIR}/compatdata_named"
+  return 0
+}
+
+resolve_compat() {
+  if ! try_resolve_compat; then
+    if [ -n "$DIR" ]; then
+      die "compatdata directory not found: $DIR"
+    fi
+    if [ -n "${STEAMCOMPAT_DIR:-}" ]; then
+      die "compatdata directory not found: $STEAMCOMPAT_DIR"
+    fi
+    die "could not find a Steam compatdata directory. Pass --dir or set STEAMCOMPAT_DIR."
+  fi
+}
+
+list_appids() {
+  local entry base
+  [ -n "$COMPAT_DIR" ] || return 1
+  [ -d "$COMPAT_DIR" ] || return 1
+  for entry in "$COMPAT_DIR"/*; do
+    [ -d "$entry" ] || continue
+    base=$(basename "$entry")
+    if [[ "$base" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$base"
+    fi
+  done | sort -n
+}
+
+escape_glob() {
+  printf '%s' "$1" | awk '
+    {
+      s = $0
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" || c == "*" || c == "?" || c == "[")
+          out = out "\\" c
+        else
+          out = out c
+      }
+      printf "%s", out
+    }
+  '
+}
+
+collect_matches() {
+  local query="$1" qlower pattern id name nlower
+  [ -n "$query" ] || return 1
+  if [[ "$query" =~ ^[0-9]+$ ]] && [ -d "${COMPAT_DIR}/${query}" ]; then
+    printf '%s\n' "$query"
+    return 0
+  fi
+  qlower=$(printf '%s' "$query" | tr '[:upper:]' '[:lower:]')
+  pattern=$(escape_glob "$qlower")
+  while IFS= read -r id || [ -n "$id" ]; do
+    [ -n "$id" ] || continue
+    if [[ "$query" =~ ^[0-9]+$ ]]; then
+      case "$id" in
+        *"$query"*)
+          printf '%s\n' "$id"
+          continue
+          ;;
+      esac
+    fi
+    name=$(resolve_name "$id")
+    nlower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+    case "$nlower" in
+      *"$pattern"*)
+        printf '%s\n' "$id"
+        ;;
+    esac
+  done < <(list_appids)
+}
+
+resolve_unique() {
+  local query="$1" matches count=0 id one=""
+  [ -n "$query" ] || die "query must not be empty"
+  matches=$(collect_matches "$query" || true)
+  if [ -z "$matches" ]; then
+    printf 'steamcompat: no prefix matches: %s\n' "$query" >&2
+    return 1
+  fi
+  while IFS= read -r id || [ -n "$id" ]; do
+    [ -n "$id" ] || continue
+    count=$((count + 1))
+    one=$id
+  done < <(printf '%s\n' "$matches")
+  if [ "$count" -ne 1 ]; then
+    printf 'steamcompat: ambiguous query: %s\n' "$query" >&2
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      printf '  %s  %s\n' "$id" "$(resolve_name "$id")" >&2
+    done < <(printf '%s\n' "$matches")
+    return 1
+  fi
+  printf '%s\n' "$one"
+}
+
+is_orphan() {
+  local id="$1"
+  [ "$id" = "0" ] && return 1
+  if is_nonsteam_id "$id"; then
+    return 1
+  fi
+  [ -f "${STEAMAPPS_DIR}/appmanifest_${id}.acf" ] && return 1
+  return 0
+}
+
+print_table_header() {
+  local with_sizes="$1"
+  if [ "$with_sizes" -eq 1 ]; then
+    printf '%-12s | %-8s | %s\n' "APP ID" "SIZE" "GAME NAME"
+    printf '%-12s-+-%-8s-+-%s\n' "------------" "--------" "----------------------------------------"
+  else
+    printf '%-12s | %s\n' "APP ID" "GAME NAME"
+    printf '%-12s-+-%s\n' "------------" "----------------------------------------"
+  fi
+}
+
+print_row() {
+  local id="$1" name="$2" kb
+  if [ "$SIZES" -eq 1 ]; then
+    kb=$(prefix_kb "$id")
+    printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$name"
+  else
+    printf '%-12s | %s\n' "$id" "$name"
+  fi
+}
+
+is_managed_link() {
+  local link="$1" target base
+  [ -L "$link" ] || return 1
+  target=$(readlink "$link") || return 1
+  base=$(basename "$target")
+  [ "$target" = "${COMPAT_DIR}/${base}" ] || return 1
+  [[ "$base" =~ ^[0-9]+$ ]] || return 1
+  return 0
+}
+
+remove_managed_links_to() {
+  local id="$1" entry target
+  [ -d "$LINK_DIR" ] || return 0
+  for entry in "$LINK_DIR"/*; do
+    [ -L "$entry" ] || continue
+    target=$(readlink "$entry" || true)
+    [ "$target" = "${COMPAT_DIR}/${id}" ] || continue
+    if is_managed_link "$entry"; then
+      rm -- "$entry" || die "could not remove symlink $entry"
+    fi
+  done
+}
+
+place_link() {
+  local id="$1" name="$2" safe dest existing
+  safe=$(sanitize_name "$name")
+  dest="${LINK_DIR}/${safe}"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    if is_managed_link "$dest"; then
+      existing=$(basename "$(readlink "$dest")")
+      if [ "$existing" != "$id" ]; then
+        dest="${LINK_DIR}/${safe} (${id})"
+      fi
+    else
+      printf 'steamcompat: leaving %s in place\n' "$dest" >&2
+      dest="${LINK_DIR}/${safe} (${id})"
+    fi
+  fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    if is_managed_link "$dest"; then
+      rm -- "$dest" || die "could not replace symlink $dest"
+    else
+      printf 'steamcompat: skipping symlink for %s; %s is not a managed symlink\n' "$id" "$dest" >&2
+      return 0
+    fi
+  fi
+  ln -s -- "${COMPAT_DIR}/${id}" "$dest" || die "could not create symlink $dest"
+}
+
+assert_deletable_prefix() {
+  local id="$1" path real parent
+  [[ "$id" =~ ^[0-9]+$ ]] || die "invalid app id"
+  path="${COMPAT_DIR}/${id}"
+  if [ -L "$path" ]; then
+    die "refusing to delete a symlink: $path"
+  fi
+  [ -d "$path" ] || die "not a directory: $path"
+  real=$(cd "$path" && pwd -P) || die "cannot resolve $path"
+  parent=$(cd "$COMPAT_DIR" && pwd -P) || die "cannot resolve compatdata directory"
+  [ "$real" = "${parent}/${id}" ] || die "refusing to delete ${real}"
+  [ "$real" != "$parent" ] || die "refusing to delete ${real}"
+  printf '%s\n' "$real"
+}
+
+require_args() {
+  local want="$1" usage_msg="$2" n
+  n=${#POSITIONAL[@]}
+  if [ "$n" -ne "$want" ]; then
+    die "$usage_msg"
+  fi
+}
+
+require_args_range() {
+  local min="$1" max="$2" usage_msg="$3" n
+  n=${#POSITIONAL[@]}
+  if [ "$n" -lt "$min" ] || [ "$n" -gt "$max" ]; then
+    die "$usage_msg"
+  fi
+}
+
+cmd_list() {
+  local id
+  require_args 0 "usage: steamcompat list"
+  print_table_header "$SIZES"
+  while IFS= read -r id || [ -n "$id" ]; do
+    [ -n "$id" ] || continue
+    print_row "$id" "$(resolve_name "$id")"
+  done < <(list_appids)
+}
+
+cmd_link() {
+  local id name
+  require_args 0 "usage: steamcompat link"
+  mkdir -p "$LINK_DIR" || die "cannot create $LINK_DIR"
+  print_table_header "$SIZES"
+  while IFS= read -r id || [ -n "$id" ]; do
+    [ -n "$id" ] || continue
+    name=$(resolve_name "$id")
+    print_row "$id" "$name"
+    remove_managed_links_to "$id"
+    place_link "$id" "$name"
+  done < <(list_appids)
+  printf '\nShortcuts created in: %s\n' "$LINK_DIR"
+}
+
+cmd_find() {
+  local query matches id
+  require_args 1 "usage: steamcompat find QUERY"
+  query="${POSITIONAL[0]}"
+  [ -n "$query" ] || die "query must not be empty"
+  matches=$(collect_matches "$query" || true)
+  if [ -z "$matches" ]; then
+    printf 'steamcompat: no prefix matches: %s\n' "$query" >&2
+    return 1
+  fi
+  print_table_header "$SIZES"
+  while IFS= read -r id || [ -n "$id" ]; do
+    [ -n "$id" ] || continue
+    print_row "$id" "$(resolve_name "$id")"
+  done < <(printf '%s\n' "$matches")
+}
+
+cmd_path() {
+  local id
+  require_args 1 "usage: steamcompat path QUERY"
+  id=$(resolve_unique "${POSITIONAL[0]}") || exit 1
+  printf '%s\n' "${COMPAT_DIR}/${id}"
+}
+
+cmd_open() {
+  local id path opener
+  require_args 1 "usage: steamcompat open QUERY"
+  id=$(resolve_unique "${POSITIONAL[0]}") || exit 1
+  path="${COMPAT_DIR}/${id}"
+  case "$(uname -s)" in
+    Darwin) opener="open" ;;
+    *) opener="xdg-open" ;;
+  esac
+  if ! command -v "$opener" >/dev/null 2>&1; then
+    die "cannot open ${path}: ${opener} not found"
+  fi
+  "$opener" "$path" || die "could not open $path"
+}
+
+cmd_size() {
+  local id kb tmp
+  require_args_range 0 1 "usage: steamcompat size [QUERY]"
+  print_table_header 1
+  if [ "${#POSITIONAL[@]}" -eq 1 ]; then
+    id=$(resolve_unique "${POSITIONAL[0]}") || exit 1
+    kb=$(prefix_kb "$id")
+    printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$(resolve_name "$id")"
+    return 0
+  fi
+  tmp=$(mktemp "${TMPDIR:-/tmp}/steamcompat-sizes.XXXXXX") || die "could not create a temporary file"
+  while IFS= read -r id || [ -n "$id" ]; do
+    [ -n "$id" ] || continue
+    kb=$(prefix_kb "$id")
+    printf '%s\t%s\n' "$kb" "$id" >> "$tmp"
+  done < <(list_appids)
+  sort -nr "$tmp" | while IFS=$(printf '\t') read -r kb id; do
+    [ -n "${id:-}" ] || continue
+    printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$(resolve_name "$id")"
+  done
+  rm -f -- "$tmp"
+}
+
+cmd_orphans() {
+  local id found=0
+  require_args 0 "usage: steamcompat orphans"
+  print_table_header "$SIZES"
+  while IFS= read -r id || [ -n "$id" ]; do
+    [ -n "$id" ] || continue
+    if is_orphan "$id"; then
+      found=1
+      print_row "$id" "$(resolve_name "$id")"
+    fi
+  done < <(list_appids)
+  if [ "$found" -eq 0 ]; then
+    printf 'No orphaned prefixes.\n' >&2
+  fi
+}
+
+cmd_backup() {
+  local query dest id out name stem stamp parent realdest
+  require_args_range 1 2 "usage: steamcompat backup QUERY [DEST]"
+  query="${POSITIONAL[0]}"
+  if [ "${#POSITIONAL[@]}" -eq 2 ]; then
+    dest="${POSITIONAL[1]}"
+  else
+    dest="."
+  fi
+  id=$(resolve_unique "$query") || exit 1
+  if [ -L "${COMPAT_DIR}/${id}" ]; then
+    die "refusing to archive a symlinked prefix: ${COMPAT_DIR}/${id}"
+  fi
+  [ -d "${COMPAT_DIR}/${id}" ] || die "prefix is not a directory: ${COMPAT_DIR}/${id}"
+  stamp=$(date +%Y%m%d-%H%M%S)
+  name=$(resolve_name "$id")
+  stem=$(archive_stem "$name")
+  if [ -d "$dest" ]; then
+    out="${dest%/}/${stem}-${id}-${stamp}.tar.gz"
+  else
+    parent=$(dirname "$dest")
+    [ -d "$parent" ] || die "backup destination not found: $dest"
+    out="$dest"
+  fi
+  realdest=$(portable_realpath "$(dirname "$out")") || die "cannot resolve backup destination"
+  case "$realdest" in
+    "${COMPAT_DIR}/${id}"|"${COMPAT_DIR}/${id}"/*)
+      die "backup destination is inside the prefix"
+      ;;
+  esac
+  tar -czf "$out" -C "$COMPAT_DIR" "$id" || die "tar failed"
+  printf '%s\n' "$out"
+}
+
+cmd_remove() {
+  local query id real answer name
+  require_args 1 "usage: steamcompat remove QUERY"
+  query="${POSITIONAL[0]}"
+  id=$(resolve_unique "$query") || exit 1
+  real=$(assert_deletable_prefix "$id") || exit 1
+  name=$(resolve_name "$id")
+  if [ "$YES" -ne 1 ]; then
+    if [ ! -t 0 ]; then
+      die "refusing to delete prefix ${id} without --yes when stdin is not a terminal"
+    fi
+    printf 'Delete prefix %s (%s)? Type the App ID to confirm: ' "$id" "$name" >&2
+    IFS= read -r answer || true
+    if [ "$answer" != "$id" ]; then
+      die "confirmation did not match; nothing deleted"
+    fi
+  fi
+  # $real is exactly the numeric prefix directory, and it is not a symlink.
+  rm -rf -- "$real" || die "could not delete $real"
+  remove_managed_links_to "$id"
+  printf 'Removed %s\n' "$real"
+}
+
+cmd_doctor() {
+  local status=0 c cf dir total=0 installed=0 orphaned=0 nonsteam=0 shared=0 id
+  local links=0 other=0 entry found_any=0 jqv
+  printf 'steamcompat %s\n' "$VERSION"
+  if command -v jq >/dev/null 2>&1; then
+    jqv=$(jq --version 2>&1 || true)
+    jqv=${jqv%%$'\n'*}
+    printf 'jq: ok (%s)\n' "$jqv"
+  else
+    printf 'jq: missing (required for Steam API name lookups)\n'
+    status=1
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    printf 'curl: ok\n'
+  else
+    printf 'curl: missing (required for Steam API name lookups)\n'
+    status=1
+  fi
+  if command -v tar >/dev/null 2>&1; then
+    printf 'tar: ok\n'
+  else
+    printf 'tar: missing (required for backup)\n'
+    status=1
+  fi
+  printf 'candidates:\n'
+  while IFS= read -r c || [ -n "$c" ]; do
+    [ -n "$c" ] || continue
+    if [ -d "$c" ]; then
+      found_any=1
+      printf '  found (%s prefixes) %s\n' "$(count_prefixes "$c")" "$c"
+    else
+      printf '  missing %s\n' "$c"
+    fi
+  done < <(all_candidates)
+  if [ "$found_any" -eq 0 ]; then
+    printf '  (none found)\n'
+  fi
+  if ! try_resolve_compat; then
+    printf 'active compatdata: not found\n'
+    if [ -n "$DIR" ]; then
+      printf '  --dir %s\n' "$DIR"
+    elif [ -n "${STEAMCOMPAT_DIR:-}" ]; then
+      printf '  STEAMCOMPAT_DIR %s\n' "$STEAMCOMPAT_DIR"
+    fi
+    status=1
+  else
+    printf 'active compatdata: %s\n' "$COMPAT_DIR"
+    printf 'steamapps: %s\n' "$STEAMAPPS_DIR"
+    printf 'named links: %s\n' "$LINK_DIR"
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      total=$((total + 1))
+      if [ "$id" = "0" ]; then
+        shared=$((shared + 1))
+      elif is_nonsteam_id "$id"; then
+        nonsteam=$((nonsteam + 1))
+      elif [ -f "${STEAMAPPS_DIR}/appmanifest_${id}.acf" ]; then
+        installed=$((installed + 1))
+      else
+        orphaned=$((orphaned + 1))
+      fi
+    done < <(list_appids)
+    printf 'prefixes: %s (installed %s, orphaned %s, non-steam %s, shared %s)\n' \
+      "$total" "$installed" "$orphaned" "$nonsteam" "$shared"
+    if [ -d "$LINK_DIR" ]; then
+      for entry in "$LINK_DIR"/*; do
+        if [ -L "$entry" ] && is_managed_link "$entry"; then
+          links=$((links + 1))
+        elif [ -e "$entry" ] || [ -L "$entry" ]; then
+          other=$((other + 1))
+        fi
+      done
+      printf 'named symlinks: %s managed, %s other entries\n' "$links" "$other"
+    else
+      printf 'named symlinks: directory not created\n'
+    fi
+  fi
+  cf=$(cache_file)
+  printf 'cache: %s\n' "$cf"
+  dir=$(dirname "$cf")
+  if mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; then
+    printf 'cache writable: yes\n'
+  else
+    printf 'cache writable: no\n'
+    status=1
+  fi
+  if [ -f "$cf" ]; then
+    printf 'cache entries: %s\n' "$(awk 'NF { n++ } END { print n+0 }' "$cf")"
+  fi
+  if [ "$OFFLINE" -eq 1 ]; then
+    printf 'mode: offline\n'
+  else
+    printf 'mode: online\n'
+  fi
+  return "$status"
+}
+
+cmd_cache() {
+  local file
+  if [ "${#POSITIONAL[@]}" -ne 1 ] || [ "${POSITIONAL[0]}" != "clear" ]; then
+    die "usage: steamcompat cache clear"
+  fi
+  file=$(cache_file)
+  if [ -f "$file" ]; then
+    rm -f -- "$file" || die "could not remove $file"
+    printf 'Removed %s\n' "$file"
+  else
+    printf 'No cache at %s\n' "$file"
+  fi
+}
+
+parse_args() {
+  CMD=""
+  POSITIONAL=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d|--dir)
+        [ $# -ge 2 ] || die "--dir requires a path"
+        DIR="$2"
+        shift 2
+        ;;
+      --offline)
+        OFFLINE=1
+        shift
+        ;;
+      -y|--yes)
+        YES=1
+        shift
+        ;;
+      -s|--sizes)
+        SIZES=1
+        shift
+        ;;
+      -h|--help)
+        CMD="help"
+        shift
+        ;;
+      -V|--version)
+        CMD="version"
+        shift
+        ;;
+      --)
+        shift
+        while [ $# -gt 0 ]; do
+          if [ -z "$CMD" ]; then
+            CMD="$1"
+          else
+            POSITIONAL+=("$1")
+          fi
+          shift
+        done
+        ;;
+      -*)
+        die "unknown option: $1"
+        ;;
+      *)
+        if [ -z "$CMD" ]; then
+          CMD="$1"
+        else
+          POSITIONAL+=("$1")
+        fi
+        shift
+        ;;
+    esac
+  done
+  if [ -z "$CMD" ]; then
+    CMD="list"
+  fi
+}
+
+main() {
+  parse_args "$@"
+  case "$CMD" in
+    help)
+      usage
+      return 0
+      ;;
+    version)
+      printf 'steamcompat %s\n' "$VERSION"
+      return 0
+      ;;
+    cache)
+      cmd_cache
+      return $?
+      ;;
+    doctor)
+      cmd_doctor
+      return $?
+      ;;
+    list|link|find|path|open|size|orphans|backup|remove)
+      resolve_compat
+      ;;
+    *)
+      die "unknown command: ${CMD}"
+      ;;
+  esac
+  case "$CMD" in
+    list) cmd_list ;;
+    link) cmd_link ;;
+    find) cmd_find ;;
+    path) cmd_path ;;
+    open) cmd_open ;;
+    size) cmd_size ;;
+    orphans) cmd_orphans ;;
+    backup) cmd_backup ;;
+    remove) cmd_remove ;;
+  esac
+}
+
+main "$@"
