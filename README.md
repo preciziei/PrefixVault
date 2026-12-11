@@ -16,7 +16,7 @@ brew install steamcompat
 ## Usage
 
 ```sh
-steamcompat                      # list prefixes with game names
+steamcompat                      # name, Proton, last played; recent first
 steamcompat list --sizes         # same list, plus disk usage
 steamcompat list --json          # JSON array of prefixes
 steamcompat libraries            # prefix counts and compatdata paths
@@ -26,12 +26,21 @@ steamcompat find hades           # partial name or App ID
 cd "$(steamcompat path hades)"   # one matching prefix path
 steamcompat open 12345           # open it in the file manager
 steamcompat size                 # largest prefixes first
+steamcompat saves hades          # Documents, Saved Games, and AppData
 steamcompat orphans              # prefixes whose game is not installed here
 steamcompat backup hades ~/bk    # tar.gz of one prefix
 steamcompat remove 424242        # delete one prefix (asks first)
 steamcompat doctor               # paths, tools, and prefix counts
 steamcompat doctor --json        # same checks as JSON
 steamcompat cache clear          # drop cached API names
+```
+
+Put this in your shell config if you want a `cd` helper. It is not part of the script:
+
+```sh
+scd() {
+  cd "$(steamcompat path "$@")" || return
+}
 ```
 
 Options, including `--json`, can come before or after the command:
@@ -47,13 +56,27 @@ With no `--dir` and no `STEAMCOMPAT_DIR`, every existing compatdata library is u
 
 `libraries` prints prefix counts and compatdata paths for every candidate, including a `libraryfolders.vdf` entry whose compatdata directory is not created yet.
 
-`list`, `find`, and `orphans` print a path header per library when more than one library is selected. One library keeps a single table. `size` sorts across the selected libraries and includes the library path when there is more than one.
+`list`, `find`, and `orphans` print a path header per library when more than one library is selected. One library keeps a single table: App ID, Proton, last played, and name. `--sizes` adds a size column on that table. `list` sorts each library by last played, recent first. Prefixes with no `LastPlayed` come after every dated row, then by App ID. `size` stays largest-first and keeps its own columns.
 
-`path`, `open`, `backup`, and `remove` require one match. The same App ID in two libraries is ambiguous.
+`path`, `open`, `saves`, `backup`, and `remove` require one match. The same App ID in two libraries is ambiguous.
 
 `orphans` ignores a prefix when `appmanifest_APPID.acf` exists in any discovered library, not only the library that holds the prefix. It still skips `0` and non-Steam shortcut ids.
 
-`--json` works on `list` and `doctor` only. `list` is an array of objects with `appid`, `name`, `path`, and `library`. `--sizes` adds integer `kb`. `doctor` is one object with the version, tool checks, libraries, prefix counts, symlink counts, cache, and offline. A failing `doctor` still prints JSON and exits non-zero.
+`--json` works on `list` and `doctor` only. `list` is an array of objects with `appid`, `name`, `path`, `library`, `proton`, and `last_played`. `proton` is the `version` file text, or `""` when that file is missing. `last_played` is a unix time, or `null`. `--sizes` adds integer `kb`. The array follows the same recent-first order as the table. `doctor` is one object with the version, tool checks, libraries, prefix counts, symlink counts, cache, and offline. A failing `doctor` still prints JSON and exits non-zero.
+
+## Proton and last played
+
+Proton is the first line of `compatdata/<appid>/version`, next to `pfx`. Last played is `LastPlayed` in `userdata/<id>/config/localconfig.vdf` under a discovered Steam install (the parent of `steamapps` when `userdata/` exists), including when `--dir` points at another library. If more than one Steam account has the app, the latest timestamp is shown, as `YYYY-MM-DD`. A missing value is `-` in the table.
+
+## Saves
+
+`saves QUERY` prints these directories when they exist, with their sizes:
+
+- `pfx/drive_c/users/steamuser/Documents`
+- `pfx/drive_c/users/steamuser/Saved Games`
+- `pfx/drive_c/users/steamuser/AppData`
+
+It does not walk the rest of the prefix. If none of them exist, it says so and exits 0. A query that does not resolve still exits 1.
 
 ## Names
 
@@ -63,9 +86,9 @@ For each numeric prefix directory, the name comes from:
 2. The same manifest in another library
 3. `AppName` from `steamapps/shortcuts.vdf` (this library, then others)
 4. The cache at `${XDG_CACHE_HOME:-~/.cache}/steamcompat/names.tsv`
-5. `https://store.steampowered.com/api/appdetails?appids=APPID` unless `--offline` is set
+5. One `https://store.steampowered.com/api/appdetails?appids=ID,ID,ID` request for the unknown ids in the selected libraries, unless `--offline` is set
 
-App ID `0` and ids above `2000000000` do not call the Store API. Only a successful API response is cached. If nothing matches:
+Each cache row is `appid`, a unix timestamp, and the name, separated by tabs. A row from older steamcompat builds is `appid` and the name only. Names older than 7 days are refreshed on the next online run. A legacy row is treated as expired online. `--offline` uses a cached name at any age, including a legacy row. A failed refresh leaves the old row in place. Only a successful API response is cached. App ID `0` and ids above `2000000000` do not call the Store API. After one online list, `list --offline` is the normal path. If nothing matches:
 
 - `0` is `Steam Shared Prefix`
 - App IDs above `2000000000` with no shortcut name are `Non-Steam Shortcut`
@@ -92,7 +115,7 @@ App ID `0` and ids above `2000000000` do not call the Store API. Only a successf
 
 `prune` deletes managed symlinks in `compatdata_named` that do not point at a live prefix under the current sanitized name or `Name (APPID)`. It leaves regular files and other symlinks alone.
 
-`remove` deletes one prefix, and only when the path is exactly that numeric directory (not a symlink, not the compatdata root). It asks you to type the App ID. A non-interactive run without `--yes` aborts. `backup` writes a `tar.gz` and does not delete the prefix.
+`remove` deletes one prefix, and only when the path is exactly that numeric directory (not a symlink, not the compatdata root). It prints the save directories from `saves`, then asks you to type the App ID. `--yes` still prints those paths and does not ask. A non-interactive run without `--yes` prints them and aborts. `backup` writes a `tar.gz`, prints the same save paths on stderr, and does not delete the prefix.
 
 ## License
 

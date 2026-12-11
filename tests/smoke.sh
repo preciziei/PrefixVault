@@ -64,6 +64,18 @@ invoke() {
   set -e
 }
 
+invoke_online() {
+  LAST_CMD="bash $(printf '%q' "$ROOT/steamcompat")"
+  local arg
+  for arg in "$@"; do
+    LAST_CMD="$LAST_CMD $(printf '%q' "$arg")"
+  done
+  set +e
+  bash "$ROOT/steamcompat" "$@" >"$OUT" 2>"$ERR"
+  EC=$?
+  set -e
+}
+
 expect_ok() {
   local desc="$1"
   shift
@@ -154,6 +166,33 @@ row_has_id() {
   ' "$OUT"
 }
 
+# Column n is 1-based after splitting a row on " | ".
+assert_field() {
+  local id="$1" n="$2" want="$3" label="$4"
+  if ! awk -v id="$id" -v n="$n" -v want="$want" '
+    BEGIN { found = 0 }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (match(line, /^[0-9]+/)) {
+        num = substr(line, RSTART, RLENGTH)
+        rest = substr(line, RSTART + RLENGTH, 1)
+        if ((rest == "" || rest !~ /[0-9]/) && num == id) {
+          found = 1
+          split($0, f, / \| /)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", f[n])
+          if (f[n] != want) exit 1
+          exit 0
+        }
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$OUT"
+  then
+    fail "$label"
+  fi
+}
+
 # --- fake Steam tree -------------------------------------------------------
 
 STEAM="$HOME/.local/share/Steam"
@@ -163,6 +202,10 @@ EXTRA_COMPAT="$EXTRA/steamapps/compatdata"
 
 mkdir -p "$MAIN_COMPAT/12345/pfx"
 printf 'save\n' >"$MAIN_COMPAT/12345/pfx/file.txt"
+printf 'GE-Proton10-1\n' >"$MAIN_COMPAT/12345/version"
+mkdir -p "$MAIN_COMPAT/12345/pfx/drive_c/users/steamuser/Documents"
+mkdir -p "$MAIN_COMPAT/12345/pfx/drive_c/users/steamuser/AppData"
+printf 'note\n' >"$MAIN_COMPAT/12345/pfx/drive_c/users/steamuser/Documents/note.txt"
 mkdir -p "$MAIN_COMPAT/0"
 mkdir -p "$MAIN_COMPAT/2200000001"
 mkdir -p "$MAIN_COMPAT/424242"
@@ -203,6 +246,50 @@ if ! tr -d '\000' <"$STEAM/steamapps/shortcuts.vdf" | grep -F -q 'Shortcut Game'
   fail "fixture: shortcuts.vdf missing AppName"
 fi
 
+# 1000 has the newer LastPlayed for 12345. 2000 is older, so a last-write
+# parser would show the wrong day when userdata is scanned in lexical order.
+mkdir -p "$STEAM/userdata/1000/config" "$STEAM/userdata/2000/config"
+cat >"$STEAM/userdata/1000/config/localconfig.vdf" <<'EOF'
+"UserLocalConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"apps"
+				{
+					"12345"
+					{
+						"LastPlayed"		"1700000000"
+					}
+					"424242"
+					{
+						"LastPlayed"		"1800000000"
+					}
+				}
+			}
+		}
+	}
+}
+EOF
+cat >"$STEAM/userdata/2000/config/localconfig.vdf" <<'EOF'
+"UserLocalConfigStore"
+{
+	"apps"
+	{
+		"12345"
+		{
+			"LastPlayed"		"1600000000"
+		}
+	}
+}
+EOF
+
+played_12345=$(date -d @1700000000 +%Y-%m-%d 2>/dev/null || date -r 1700000000 +%Y-%m-%d)
+played_424242=$(date -d @1800000000 +%Y-%m-%d 2>/dev/null || date -r 1800000000 +%Y-%m-%d)
+
 # --- 1. list ----------------------------------------------------------------
 
 expect_ok "assertion 1: list" list
@@ -216,6 +303,56 @@ assert_row "88" "Extra Game" "assertion 1: list row 88 missing Extra Game"
 if grep -F "Non-Steam Shortcut" "$OUT" >/dev/null; then
   fail "assertion 1: list used fallback Non-Steam Shortcut instead of Shortcut Game"
 fi
+
+header=$(grep -m1 '^APP ID' "$OUT" || true)
+case "$header" in
+  *PROTON*) ;;
+  *) fail "assertion 1: list header missing PROTON" ;;
+esac
+case "$header" in
+  *"LAST PLAYED"*) ;;
+  *) fail "assertion 1: list header missing LAST PLAYED" ;;
+esac
+case "$header" in
+  *SIZE*) fail "assertion 1: default list has a SIZE column" ;;
+esac
+assert_field "12345" 2 "GE-Proton10-1" "assertion 1: proton column for 12345"
+assert_field "12345" 3 "$played_12345" "assertion 1: last played for 12345"
+assert_field "424242" 2 "-" "assertion 1: missing version file should print -"
+assert_field "424242" 3 "$played_424242" "assertion 1: last played for 424242"
+assert_field "0" 2 "-" "assertion 1: App ID 0 proton column"
+assert_field "0" 3 "-" "assertion 1: App ID 0 has no last played"
+awk -v root="$MAIN_COMPAT" -v extra="$EXTRA_COMPAT" '
+  index($0, root) { inlib = 1; next }
+  inlib && index($0, extra) { exit }
+  inlib {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    if (match(line, /^[0-9]+/)) {
+      print substr(line, RSTART, RLENGTH)
+    }
+  }
+' "$OUT" >"$TMP/order-got"
+printf '%s\n' 424242 12345 0 77 2200000001 >"$TMP/order-want"
+if ! cmp -s "$TMP/order-want" "$TMP/order-got"; then
+  fail "assertion 1: main library is not sorted recent first"
+fi
+
+expect_ok "assertion 1: list --sizes" list --sizes
+header=$(grep -m1 '^APP ID' "$OUT" || true)
+case "$header" in
+  *SIZE*) ;;
+  *) fail "assertion 1: list --sizes header missing SIZE" ;;
+esac
+case "$header" in
+  *PROTON*) ;;
+  *) fail "assertion 1: list --sizes header missing PROTON" ;;
+esac
+case "$header" in
+  *"LAST PLAYED"*) ;;
+  *) fail "assertion 1: list --sizes header missing LAST PLAYED" ;;
+esac
+assert_row "12345" "Test Game" "assertion 1: list --sizes row 12345 missing Test Game"
 
 # --- 2. orphans -------------------------------------------------------------
 
@@ -287,12 +424,29 @@ def walk(node):
             for item in walk(value):
                 yield item
 
-for obj in walk(data):
-    path = obj.get("path")
-    if (obj.get("appid") == "12345" and obj.get("name") == "Test Game"
-            and isinstance(path, str) and path.endswith("/12345")):
-        sys.exit(0)
-sys.exit("no object with appid \"12345\", name \"Test Game\", and path ending in /12345")
+ids = [obj.get("appid") for obj in data if isinstance(obj, dict)]
+if ids.index("424242") > ids.index("12345"):
+    sys.exit("424242 should sort before 12345")
+found = False
+for obj in data:
+    if not isinstance(obj, dict):
+        continue
+    if obj.get("appid") == "12345" and obj.get("name") == "Test Game":
+        path = obj.get("path")
+        if not (isinstance(path, str) and path.endswith("/12345")):
+            sys.exit("path does not end with /12345: %r" % (path,))
+        if obj.get("proton") != "GE-Proton10-1":
+            sys.exit("proton is not GE-Proton10-1: %r" % (obj.get("proton"),))
+        if obj.get("last_played") != 1700000000:
+            sys.exit("last_played is not 1700000000: %r" % (obj.get("last_played"),))
+        found = True
+    if obj.get("appid") == "0":
+        if obj.get("proton") != "":
+            sys.exit("app 0 proton is not empty: %r" % (obj.get("proton"),))
+        if obj.get("last_played") is not None:
+            sys.exit("app 0 last_played is not null: %r" % (obj.get("last_played"),))
+if not found:
+    sys.exit("no object with appid 12345 and name Test Game")
 ' "$OUT" >"$TMP/py.out" 2>"$TMP/py.err"
   py_ec=$?
   set -e
@@ -336,6 +490,10 @@ for obj in walk(data):
         kb = obj.get("kb")
         if isinstance(kb, bool) or not isinstance(kb, int):
             sys.exit("kb is not an integer: %r" % (kb,))
+        if obj.get("proton") != "GE-Proton10-1":
+            sys.exit("proton is not GE-Proton10-1: %r" % (obj.get("proton"),))
+        if obj.get("last_played") != 1700000000:
+            sys.exit("last_played is not 1700000000: %r" % (obj.get("last_played"),))
         sys.exit(0)
 sys.exit("no object with appid \"12345\", name \"Test Game\", and path ending in /12345")
 ' "$OUT" >"$TMP/py.out" 2>"$TMP/py.err"
@@ -364,8 +522,8 @@ with open(sys.argv[1], "r") as fh:
     data = json.load(fh)
 if not isinstance(data, dict):
     sys.exit("top-level JSON is not an object")
-if data.get("version") != "1.0.1":
-    sys.exit("version is not \"1.0.1\": %r" % (data.get("version"),))
+if data.get("version") != "1.1.0":
+    sys.exit("version is not \"1.1.0\": %r" % (data.get("version"),))
 if data.get("offline") is not True:
     sys.exit("offline is not true: %r" % (data.get("offline"),))
 if not isinstance(data.get("libraries"), list):
@@ -382,6 +540,7 @@ fi
 # --- 10. --json on an unsupported command ----------------------------------
 
 expect_fail "assertion 10: path --json should exit non-zero" path --json 12345
+expect_fail "assertion 10: saves --json should exit non-zero" saves --json 12345
 
 # --- single-library list ----------------------------------------------------
 
@@ -395,6 +554,26 @@ fi
 if ! grep -F -q 'Test Game' "$OUT"; then
   fail "single-library list missing Test Game"
 fi
+headers=$(grep -c '^APP ID' "$OUT" || true)
+if [ "$headers" -ne 1 ]; then
+  fail "single-library list printed ${headers:-0} tables"
+fi
+
+expect_ok "saves" saves 12345
+if ! grep -F -q 'drive_c/users/steamuser/Documents' "$OUT"; then
+  fail "saves did not print Documents"
+fi
+if ! grep -F -q 'drive_c/users/steamuser/AppData' "$OUT"; then
+  fail "saves did not print AppData"
+fi
+if grep -F -q 'Saved Games' "$OUT"; then
+  fail "saves printed a missing Saved Games directory"
+fi
+expect_ok "saves with no save directories" --dir "$SINGLE/compatdata" saves 12345
+if ! grep -F -q 'No save directories under pfx/drive_c/users/steamuser.' "$OUT"; then
+  fail "saves did not report a prefix with no save directories"
+fi
+expect_fail "saves with no match" saves 'no-such-game-xyz'
 
 # --- 4. link ----------------------------------------------------------------
 
@@ -469,6 +648,9 @@ if ! tar -tzf "$archive" | grep -q '^12345'; then
   tar -tzf "$archive" >"$OUT" || true
   fail "assertion 5: backup listing has no path starting with 12345"
 fi
+if ! grep -F -q 'drive_c/users/steamuser/Documents' "$ERR"; then
+  fail "assertion 5: backup stderr did not mention Documents"
+fi
 
 expect_fail "assertion 5: backup inside the prefix should fail" backup 12345 "$MAIN_COMPAT/12345/inside.tar.gz"
 if ! grep -F "inside the prefix" "$ERR" >/dev/null; then
@@ -509,11 +691,14 @@ fi
 if [ ! -d "$NOYES/compatdata/321" ]; then
   fail "assertion 6: remove without --yes deleted the prefix"
 fi
+if ! grep -F -q 'No save directories under pfx/drive_c/users/steamuser.' "$ERR"; then
+  fail "assertion 6: remove without --yes did not mention save directories"
+fi
 
 # remove --yes deletes the prefix and its managed symlink.
 YES_LIB="$TMP/remove-yes/steamapps"
-mkdir -p "$YES_LIB/compatdata/321/pfx" "$YES_LIB/compatdata_named"
-printf 'gone\n' >"$YES_LIB/compatdata/321/pfx/file.txt"
+mkdir -p "$YES_LIB/compatdata/321/pfx/drive_c/users/steamuser/Documents" "$YES_LIB/compatdata_named"
+printf 'gone\n' >"$YES_LIB/compatdata/321/pfx/drive_c/users/steamuser/Documents/slot.txt"
 write_name "$YES_LIB/appmanifest_321.acf" "Test Game"
 yes_compat=$(cd "$YES_LIB/compatdata" && pwd -P)
 ln -s "$yes_compat/321" "$YES_LIB/compatdata_named/Test Game"
@@ -523,6 +708,9 @@ if [ -e "$YES_LIB/compatdata/321" ] || [ -L "$YES_LIB/compatdata/321" ]; then
 fi
 if [ -e "$YES_LIB/compatdata_named/Test Game" ] || [ -L "$YES_LIB/compatdata_named/Test Game" ]; then
   fail "assertion 6: remove --yes left the managed symlink in place"
+fi
+if ! grep -F -q 'drive_c/users/steamuser/Documents' "$ERR"; then
+  fail "assertion 6: remove --yes did not mention Documents"
 fi
 
 # --- 7. prune ---------------------------------------------------------------
@@ -556,5 +744,101 @@ fi
 if ! grep -F -q 'keep-plain' "$PRUNE_LIB/compatdata_named/plain.txt"; then
   fail "assertion 7: regular file contents changed"
 fi
+
+# --- Store batch and cache age ---------------------------------------------
+
+BIN="$TMP/bin"
+mkdir -p "$BIN"
+CURL_LOG="$TMP/curl.log"
+CURL_BODY="$TMP/curl.body"
+export CURL_LOG CURL_BODY
+cat >"$BIN/curl" <<'EOF'
+#!/bin/bash
+url="${@: -1}"
+printf '%s\n' "$url" >> "${CURL_LOG:?}"
+cat "${CURL_BODY:?}"
+EOF
+chmod +x "$BIN/curl"
+: >"$CURL_LOG"
+STALE="$TMP/stale-lib/steamapps"
+mkdir -p "$STALE/compatdata/424242" "$XDG_CACHE_HOME/steamcompat"
+
+if ! command -v jq >/dev/null 2>&1; then
+  printf 'skip: jq not found; not testing the Store batch or cache refresh\n' >&2
+else
+  API="$TMP/api-lib/steamapps"
+  mkdir -p "$API/compatdata/100" "$API/compatdata/200" "$API/compatdata/300"
+  cat >"$CURL_BODY" <<'EOF'
+{"100":{"success":true,"data":{"name":"Alpha"}},"200":{"success":true,"data":{"name":"Beta"}},"300":{"success":false}}
+EOF
+  : >"$CURL_LOG"
+  rm -f "$XDG_CACHE_HOME/steamcompat/names.tsv"
+  PATH="$BIN:$PATH" invoke_online --dir "$API/compatdata" list
+  if [ "$EC" -ne 0 ]; then
+    fail "batch list (exit $EC)"
+  fi
+  calls=$(wc -l <"$CURL_LOG" | tr -d ' ')
+  if [ "$calls" -ne 1 ]; then
+    fail "batch list called curl ${calls:-0} times"
+  fi
+  if ! grep -F -q 'appids=100,200,300' "$CURL_LOG"; then
+    fail "batch list URL was not one appids=100,200,300 request"
+  fi
+  assert_row "100" "Alpha" "batch list missing Alpha"
+  assert_row "200" "Beta" "batch list missing Beta"
+  assert_row "300" "Unknown App" "batch list cached a failed Store response"
+
+  now=$(date +%s)
+  old=$((now - 604800 - 30))
+  fresh=$((now - 3600))
+  printf '424242\t%s\tStale Name\n' "$old" >"$XDG_CACHE_HOME/steamcompat/names.tsv"
+  cat >"$CURL_BODY" <<'EOF'
+{"424242":{"success":true,"data":{"name":"Refreshed Name"}}}
+EOF
+  : >"$CURL_LOG"
+  PATH="$BIN:$PATH" invoke_online --dir "$STALE/compatdata" list
+  if [ "$EC" -ne 0 ]; then
+    fail "stale cache refresh (exit $EC)"
+  fi
+  calls=$(wc -l <"$CURL_LOG" | tr -d ' ')
+  if [ "$calls" -ne 1 ]; then
+    fail "stale cache refresh called curl ${calls:-0} times"
+  fi
+  assert_row "424242" "Refreshed Name" "stale cache was not refreshed"
+  if grep -F -q 'Stale Name' "$OUT"; then
+    fail "stale cache refresh still printed Stale Name"
+  fi
+  cached_ts=$(awk -F '\t' '$1 == "424242" { print $2; exit }' "$XDG_CACHE_HOME/steamcompat/names.tsv")
+  case "${cached_ts:-}" in
+    ''|*[!0-9]*) fail "refreshed cache row has no timestamp" ;;
+  esac
+  if [ $((now - cached_ts)) -gt 120 ]; then
+    fail "refreshed cache timestamp is not recent"
+  fi
+
+  printf '424242\t%s\tKept Name\n' "$fresh" >"$XDG_CACHE_HOME/steamcompat/names.tsv"
+  : >"$CURL_LOG"
+  PATH="$BIN:$PATH" invoke_online --dir "$STALE/compatdata" list
+  if [ "$EC" -ne 0 ]; then
+    fail "fresh cache list (exit $EC)"
+  fi
+  if [ -s "$CURL_LOG" ]; then
+    fail "fresh cache list contacted the Store API"
+  fi
+  assert_row "424242" "Kept Name" "fresh cache name was not used"
+fi
+
+printf '424242\t%s\tOffline Name\n' "$(($(date +%s) - 604800 - 30))" >"$XDG_CACHE_HOME/steamcompat/names.tsv"
+: >"$CURL_LOG"
+PATH="$BIN:$PATH" invoke --dir "$STALE/compatdata" list
+if ! grep -F -q 'Offline Name' "$OUT"; then
+  fail "offline list ignored a stale cached name"
+fi
+if [ -s "$CURL_LOG" ]; then
+  fail "offline list contacted the Store API"
+fi
+printf '424242\tLegacy Name\n' >"$XDG_CACHE_HOME/steamcompat/names.tsv"
+PATH="$BIN:$PATH" invoke --dir "$STALE/compatdata" list
+assert_row "424242" "Legacy Name" "offline list ignored a legacy cache row"
 
 printf 'ok\n'

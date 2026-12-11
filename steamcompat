@@ -7,8 +7,9 @@ set -u
 set -o pipefail
 unset CDPATH
 
-VERSION="1.0.1"
+VERSION="1.1.0"
 API_URL="https://store.steampowered.com/api/appdetails?appids="
+CACHE_MAX_AGE=604800
 
 DIR=""
 OFFLINE=0
@@ -40,6 +41,13 @@ STAT_LINKS=0
 STAT_OTHER=0
 STAT_LINKDIRS=0
 
+LP_N=0
+LP_FILE_N=0
+LP_READY=0
+UD_N=0
+API_PREFETCHED=0
+PRE_N=0
+
 die() {
   printf 'steamcompat: %s\n' "$1" >&2
   exit 1
@@ -52,7 +60,7 @@ Usage: steamcompat [options] [<command>] [args]
 Manage Steam compatdata (Proton prefixes) with real game names.
 
 Commands:
-  list                 List prefixes (default; does not change anything)
+  list                 List prefixes (default; Proton, last played, recent first)
   libraries            Prefix counts for every discovered compatdata directory
   link                 List prefixes and create named symlinks
   prune                Remove stale named symlinks
@@ -60,6 +68,7 @@ Commands:
   path QUERY           Print one prefix path
   open QUERY           Open one prefix in the file manager
   size [QUERY]         Show disk usage, largest first
+  saves QUERY          Show save directories in one prefix
   orphans              Prefixes whose game is not installed here
   backup QUERY [DEST]  Archive one prefix as a tar.gz
   remove QUERY         Delete one prefix (asks first)
@@ -84,7 +93,15 @@ libraries always prints every discovered candidate.
 An exact App ID match wins over partial matches. Names come from
 appmanifest_APPID.acf in this library and then other libraries, AppName
 in steamapps/shortcuts.vdf, the local cache, then the Steam Store API.
-Non-Steam shortcut names come from shortcuts.vdf.
+Non-Steam shortcut names come from shortcuts.vdf. Unknown Store names in
+one list are one request. Cached names older than a week are refreshed.
+--offline uses the cache at any age.
+
+list reads each prefix's version file and LastPlayed from
+userdata/<id>/config/localconfig.vdf. One library is one table, recent
+first. saves prints Documents, Saved Games, and AppData under
+pfx/drive_c/users/steamuser when they exist. remove and backup print
+those same paths.
 
 Environment:
   STEAMCOMPAT_DIR      Default compatdata directory
@@ -104,22 +121,50 @@ cache_file() {
   printf '%s/steamcompat/names.tsv\n' "$root"
 }
 
-cache_get() {
-  local id="$1" file name
+# Print "epoch<TAB>name", or "<TAB>name" for a legacy row with no timestamp.
+cache_read() {
+  local id="$1" file row
   file=$(cache_file)
   [ -f "$file" ] || return 1
-  name=$(awk -F '\t' -v id="$id" '
+  row=$(awk -F '\t' -v id="$id" '
     $1 == id && index($0, "\t") > 0 {
-      print substr($0, index($0, "\t") + 1)
+      if (NF >= 3 && $2 ~ /^[0-9]{10}$/) {
+        printf "%s\t%s", $2, substr($0, length($1) + length($2) + 3)
+      } else {
+        printf "\t%s", substr($0, index($0, "\t") + 1)
+      }
       exit
     }
   ' "$file") || return 1
+  [ -n "$row" ] || return 1
+  printf '%s' "$row"
+}
+
+cache_get_any() {
+  local row name
+  row=$(cache_read "$1") || return 1
+  name=${row#*$'\t'}
   [ -n "$name" ] || return 1
   printf '%s' "$name"
 }
 
+cache_get_fresh() {
+  local row ts name now age
+  row=$(cache_read "$1") || return 1
+  ts=${row%%$'\t'*}
+  name=${row#*$'\t'}
+  [ -n "$name" ] || return 1
+  case "${ts:-}" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  now=$(date +%s)
+  age=$((now - ts))
+  [ "$age" -le "$CACHE_MAX_AGE" ] || return 1
+  printf '%s' "$name"
+}
+
 cache_put() {
-  local id="$1" name="$2" file dir tmp
+  local id="$1" name="$2" file dir tmp now
   [ -n "$id" ] || return 1
   [ -n "$name" ] || return 1
   name=$(printf '%s' "$name" | tr -d '\t\r\n')
@@ -131,7 +176,8 @@ cache_put() {
   if [ -f "$file" ]; then
     awk -F '\t' -v id="$id" '$1 != id { print }' "$file" > "$tmp" || true
   fi
-  printf '%s\t%s\n' "$id" "$name" >> "$tmp"
+  now=$(date +%s)
+  printf '%s\t%s\t%s\n' "$id" "$now" "$name" >> "$tmp"
   mv -f "$tmp" "$file"
 }
 
@@ -171,19 +217,42 @@ warn_missing_api_tools() {
   fi
 }
 
-fetch_api_name() {
-  local id="$1" response name
+fetch_api_batch() {
+  local i joined="" response line id name
   if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
     warn_missing_api_tools
     return 1
   fi
+  i=0
+  while [ "$i" -lt "$PRE_N" ]; do
+    if [ -z "$joined" ]; then
+      joined="${PRE_IDS[$i]}"
+    else
+      joined="${joined},${PRE_IDS[$i]}"
+    fi
+    i=$((i + 1))
+  done
+  [ -n "$joined" ] || return 0
   response=$(curl -fsS --max-time 15 -A "steamcompat/${VERSION}" \
-    "${API_URL}${id}" 2>/dev/null) || return 1
-  name=$(printf '%s' "$response" | jq -r --arg id "$id" '.[$id].data.name // empty' 2>/dev/null) || return 1
-  if [ -z "$name" ] || [ "$name" = "null" ]; then
+    "${API_URL}${joined}" 2>/dev/null) || {
+    printf 'steamcompat: Steam API lookup failed; using cached names\n' >&2
     return 1
-  fi
-  printf '%s' "$name"
+  }
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    id=${line%%$'\t'*}
+    name=${line#*$'\t'}
+    [ -n "$id" ] || continue
+    [ "$id" != "$line" ] || continue
+    [ -n "$name" ] || continue
+    cache_put "$id" "$name" || printf 'steamcompat: could not update the name cache\n' >&2
+  done < <(printf '%s' "$response" | jq -r '
+    to_entries[]
+    | select(.value.success == true)
+    | (.value.data.name // "") as $n
+    | select($n != "" and $n != "null")
+    | "\(.key)\t\($n)"
+  ' 2>/dev/null || true)
 }
 
 json_escape() {
@@ -426,7 +495,7 @@ shortcut_name() {
   return 1
 }
 
-resolve_name() {
+local_name() {
   local id="$1" name i sa prefer
   name=$(manifest_name_in "$STEAMAPPS_DIR" "$id" || true)
   if [ -n "$name" ]; then
@@ -451,25 +520,311 @@ resolve_name() {
     printf '%s' "$name"
     return 0
   fi
-  name=$(cache_get "$id" || true)
+  return 1
+}
+
+id_needs_api() {
+  local id="$1" name
+  [ "$id" != "0" ] || return 1
+  if is_nonsteam_id "$id"; then
+    return 1
+  fi
+  name=$(local_name "$id" || true)
+  [ -z "$name" ] || return 1
+  name=$(cache_get_fresh "$id" || true)
+  [ -z "$name" ] || return 1
+  return 0
+}
+
+prefetch_selected() {
+  local saved_compat saved_steam saved_link i id j seen
+  [ "$OFFLINE" -eq 1 ] && return 0
+  [ "$API_PREFETCHED" -eq 1 ] && return 0
+  API_PREFETCHED=1
+  saved_compat="$COMPAT_DIR"
+  saved_steam="$STEAMAPPS_DIR"
+  saved_link="$LINK_DIR"
+  PRE_N=0
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      seen=0
+      j=0
+      while [ "$j" -lt "$PRE_N" ]; do
+        if [ "${PRE_IDS[$j]}" = "$id" ]; then
+          seen=1
+          break
+        fi
+        j=$((j + 1))
+      done
+      if [ "$seen" -eq 0 ] && id_needs_api "$id"; then
+        PRE_IDS[$PRE_N]="$id"
+        PRE_N=$((PRE_N + 1))
+      fi
+    done < <(list_appids)
+    i=$((i + 1))
+  done
+  COMPAT_DIR="$saved_compat"
+  STEAMAPPS_DIR="$saved_steam"
+  LINK_DIR="$saved_link"
+  if [ "$PRE_N" -eq 0 ]; then
+    return 0
+  fi
+  fetch_api_batch || true
+}
+
+resolve_name() {
+  local id="$1" name
+  prefetch_selected
+  name=$(local_name "$id" || true)
   if [ -n "$name" ]; then
     printf '%s' "$name"
     return 0
   fi
-  if [ "$OFFLINE" -eq 0 ] && [ "$id" != "0" ] && ! is_nonsteam_id "$id"; then
-    if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-      name=$(fetch_api_name "$id" || true)
-      sleep 0.3
-      if [ -n "$name" ]; then
-        cache_put "$id" "$name" || printf 'steamcompat: could not update the name cache\n' >&2
-        printf '%s' "$name"
-        return 0
-      fi
-    else
-      warn_missing_api_tools
+  if [ "$OFFLINE" -eq 1 ]; then
+    name=$(cache_get_any "$id" || true)
+  else
+    name=$(cache_get_fresh "$id" || true)
+    if [ -z "$name" ]; then
+      name=$(cache_get_any "$id" || true)
     fi
   fi
+  if [ -n "$name" ]; then
+    printf '%s' "$name"
+    return 0
+  fi
   fallback_name "$id"
+}
+
+proton_raw() {
+  local id="$1" f line
+  f="${COMPAT_DIR}/${id}/version"
+  [ -f "$f" ] && [ -r "$f" ] || return 1
+  IFS= read -r line < "$f" || return 1
+  line=$(printf '%s' "$line" | tr -d '\r')
+  line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  [ -n "$line" ] || return 1
+  printf '%s' "$line"
+}
+
+proton_label() {
+  local v
+  v=$(proton_raw "$1" || true)
+  if [ -n "$v" ]; then
+    printf '%s' "$v"
+  else
+    printf '%s' "-"
+  fi
+}
+
+format_epoch() {
+  local ts="$1" out
+  out=$(date -d "@${ts}" +%Y-%m-%d 2>/dev/null || date -r "$ts" +%Y-%m-%d 2>/dev/null || true)
+  if [ -n "$out" ]; then
+    printf '%s' "$out"
+  else
+    printf '%s' "-"
+  fi
+}
+
+parse_last_played() {
+  awk '
+    BEGIN { pending = ""; in_app = 0; depth = 0; app = "" }
+    function brace_delta(s,    n, i, c) {
+      n = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "{") n++
+        else if (c == "}") n--
+      }
+      return n
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (!in_app) {
+        if (match(line, /^[[:space:]]*"[0-9]+"[[:space:]]*$/)) {
+          pending = line
+          sub(/^[[:space:]]*"/, "", pending)
+          sub(/"[[:space:]]*$/, "", pending)
+          next
+        }
+        if (pending != "" && line ~ /^[[:space:]]*\{[[:space:]]*$/) {
+          in_app = 1
+          app = pending
+          depth = 1
+          pending = ""
+          next
+        }
+        pending = ""
+        next
+      }
+      if (depth == 1 && match(line, /^[[:space:]]*"LastPlayed"[[:space:]]*"[0-9]+"/)) {
+        ts = line
+        sub(/^[[:space:]]*"LastPlayed"[[:space:]]*"/, "", ts)
+        sub(/".*/, "", ts)
+        if (ts ~ /^[0-9]+$/) printf "%s\t%s\n", app, ts
+      }
+      depth += brace_delta(line)
+      if (depth <= 0) {
+        in_app = 0
+        depth = 0
+        app = ""
+      }
+    }
+  ' "$1"
+}
+
+note_last_played() {
+  local id="$1" ts="$2" i
+  case "$ts" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  i=0
+  while [ "$i" -lt "$LP_N" ]; do
+    if [ "${LP_ID[$i]}" = "$id" ]; then
+      if [ "$ts" -gt "${LP_TS[$i]}" ]; then
+        LP_TS[$i]="$ts"
+      fi
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  LP_ID[$LP_N]="$id"
+  LP_TS[$LP_N]="$ts"
+  LP_N=$((LP_N + 1))
+}
+
+load_localconfig() {
+  local file="$1" i line id ts
+  i=0
+  while [ "$i" -lt "$LP_FILE_N" ]; do
+    if [ "${LP_FILES[$i]}" = "$file" ]; then
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  LP_FILES[$LP_FILE_N]="$file"
+  LP_FILE_N=$((LP_FILE_N + 1))
+  [ -r "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    id=${line%%$'\t'*}
+    ts=${line#*$'\t'}
+    [ -n "$id" ] || continue
+    [ "$id" != "$line" ] || continue
+    note_last_played "$id" "$ts"
+  done < <(parse_last_played "$file" || true)
+}
+
+add_userdata_root() {
+  local compat="$1" root i
+  [ -n "$compat" ] || return 0
+  root=$(dirname "$compat")
+  root=$(dirname "$root")
+  [ -n "$root" ] && [ "$root" != "/" ] || return 0
+  [ -d "${root}/userdata" ] || return 0
+  i=0
+  while [ "$i" -lt "$UD_N" ]; do
+    if [ "${UD_ROOTS[$i]}" = "$root" ]; then
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  UD_ROOTS[$UD_N]="$root"
+  UD_N=$((UD_N + 1))
+}
+
+ensure_last_played() {
+  local i root entry file
+  [ "$LP_READY" -eq 1 ] && return 0
+  LP_READY=1
+  UD_N=0
+  ensure_candidates
+  i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    add_userdata_root "${CAND_PATHS[$i]}"
+    i=$((i + 1))
+  done
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    add_userdata_root "${SELECTED_PATHS[$i]}"
+    i=$((i + 1))
+  done
+  add_userdata_root "$COMPAT_DIR"
+  i=0
+  while [ "$i" -lt "$UD_N" ]; do
+    root="${UD_ROOTS[$i]}"
+    for entry in "$root"/userdata/*; do
+      [ -d "$entry" ] || continue
+      file="${entry}/config/localconfig.vdf"
+      [ -f "$file" ] || continue
+      load_localconfig "$file"
+    done
+    i=$((i + 1))
+  done
+}
+
+last_played_epoch() {
+  local id="$1" i
+  ensure_last_played
+  i=0
+  while [ "$i" -lt "$LP_N" ]; do
+    if [ "${LP_ID[$i]}" = "$id" ]; then
+      printf '%s' "${LP_TS[$i]}"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+last_played_label() {
+  local ts
+  ts=$(last_played_epoch "$1" || true)
+  if [ -z "$ts" ]; then
+    printf '%s' "-"
+    return 0
+  fi
+  format_epoch "$ts"
+}
+
+dir_kb() {
+  local kb
+  kb=$(du -sk "$1" 2>/dev/null | awk '{ print $1; exit }') || true
+  case "${kb:-}" in
+    ''|*[!0-9]*) kb=0 ;;
+  esac
+  printf '%s' "$kb"
+}
+
+save_paths() {
+  local id="$1" rel path
+  for rel in \
+    "pfx/drive_c/users/steamuser/Documents" \
+    "pfx/drive_c/users/steamuser/Saved Games" \
+    "pfx/drive_c/users/steamuser/AppData"
+  do
+    path="${COMPAT_DIR}/${id}/${rel}"
+    if [ -d "$path" ]; then
+      printf '%s\n' "$path"
+    fi
+  done
+}
+
+print_save_report() {
+  local id="$1" path count=0 kb
+  while IFS= read -r path || [ -n "$path" ]; do
+    [ -n "$path" ] || continue
+    count=1
+    kb=$(dir_kb "$path")
+    printf '%8s  %s\n' "$(human_kb "$kb")" "$path"
+  done < <(save_paths "$id")
+  if [ "$count" -eq 0 ]; then
+    printf '%s\n' "No save directories under pfx/drive_c/users/steamuser."
+  fi
 }
 
 sanitize_name() {
@@ -808,12 +1163,17 @@ is_orphan() {
 print_table_header() {
   local with_sizes="$1"
   if [ "$with_sizes" -eq 1 ]; then
-    printf '%-12s | %-8s | %s\n' "APP ID" "SIZE" "GAME NAME"
-    printf '%-12s-+-%-8s-+-%s\n' "------------" "--------" "----------------------------------------"
+    printf '%-12s | %-8s | %-18s | %-11s | %s\n' "APP ID" "SIZE" "PROTON" "LAST PLAYED" "GAME NAME"
+    printf '%-12s-+-%-8s-+-%-18s-+-%-11s-+-%s\n' "------------" "--------" "------------------" "-----------" "----------------------------------------"
   else
-    printf '%-12s | %s\n' "APP ID" "GAME NAME"
-    printf '%-12s-+-%s\n' "------------" "----------------------------------------"
+    printf '%-12s | %-18s | %-11s | %s\n' "APP ID" "PROTON" "LAST PLAYED" "GAME NAME"
+    printf '%-12s-+-%-18s-+-%-11s-+-%s\n' "------------" "------------------" "-----------" "----------------------------------------"
   fi
+}
+
+print_size_header() {
+  printf '%-12s | %-8s | %s\n' "APP ID" "SIZE" "GAME NAME"
+  printf '%-12s-+-%-8s-+-%s\n' "------------" "--------" "----------------------------------------"
 }
 
 print_size_header_wide() {
@@ -822,13 +1182,33 @@ print_size_header_wide() {
 }
 
 print_row() {
-  local id="$1" name="$2" kb
+  local id="$1" name="$2" kb proton played
+  proton=$(proton_label "$id")
+  played=$(last_played_label "$id")
   if [ "$SIZES" -eq 1 ]; then
     kb=$(prefix_kb "$id")
-    printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$name"
+    printf '%-12s | %-8s | %-18s | %-11s | %s\n' "$id" "$(human_kb "$kb")" "$proton" "$played" "$name"
   else
-    printf '%-12s | %s\n' "$id" "$name"
+    printf '%-12s | %-18s | %-11s | %s\n' "$id" "$proton" "$played" "$name"
   fi
+}
+
+list_sorted_ids() {
+  local id ts tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/steamcompat-list.XXXXXX") || die "could not create a temporary file"
+  while IFS= read -r id || [ -n "$id" ]; do
+    [ -n "$id" ] || continue
+    ts=$(last_played_epoch "$id" || true)
+    case "${ts:-}" in
+      ''|*[!0-9]*) ts=0 ;;
+    esac
+    printf '%s\t%s\n' "$ts" "$id" >> "$tmp"
+  done < <(list_appids)
+  sort -t "$(printf '\t')" -k1,1nr -k2,2n "$tmp" | while IFS="$(printf '\t')" read -r _ts id; do
+    [ -n "${id:-}" ] || continue
+    printf '%s\n' "$id"
+  done
+  rm -f -- "$tmp"
 }
 
 open_library_section() {
@@ -964,7 +1344,7 @@ cmd_libraries() {
 }
 
 cmd_list_json() {
-  local i id first=1
+  local i id first=1 played
   printf '['
   i=0
   while [ "$i" -lt "$SELECTED_N" ]; do
@@ -975,16 +1355,26 @@ cmd_list_json() {
         printf ','
       fi
       first=0
-      printf '{"appid":"%s","name":"%s","path":"%s","library":"%s"' \
+      played=$(last_played_epoch "$id" || true)
+      case "${played:-}" in
+        ''|*[!0-9]*) played="" ;;
+      esac
+      printf '{"appid":"%s","name":"%s","path":"%s","library":"%s","proton":"%s"' \
         "$id" \
         "$(json_escape "$(resolve_name "$id")")" \
         "$(json_escape "${COMPAT_DIR}/${id}")" \
-        "$(json_escape "$COMPAT_DIR")"
+        "$(json_escape "$COMPAT_DIR")" \
+        "$(json_escape "$(proton_raw "$id" || true)")"
+      if [ -n "$played" ]; then
+        printf ',"last_played":%s' "$played"
+      else
+        printf ',"last_played":null'
+      fi
       if [ "$SIZES" -eq 1 ]; then
         printf ',"kb":%s' "$(prefix_kb "$id")"
       fi
       printf '}'
-    done < <(list_appids)
+    done < <(list_sorted_ids)
     i=$((i + 1))
   done
   printf ']\n'
@@ -1005,7 +1395,7 @@ cmd_list() {
     while IFS= read -r id || [ -n "$id" ]; do
       [ -n "$id" ] || continue
       print_row "$id" "$(resolve_name "$id")"
-    done < <(list_appids)
+    done < <(list_sorted_ids)
     i=$((i + 1))
   done
 }
@@ -1111,7 +1501,7 @@ cmd_size() {
   if [ "$SELECTED_N" -gt 1 ]; then
     print_size_header_wide
   else
-    print_table_header 1
+    print_size_header
   fi
   if [ "${#POSITIONAL[@]}" -eq 1 ]; then
     resolve_unique "${POSITIONAL[0]}" || exit 1
@@ -1203,6 +1593,7 @@ cmd_backup() {
       die "backup destination is inside the prefix"
       ;;
   esac
+  print_save_report "$id" >&2
   tar -czf "$out" -C "$COMPAT_DIR" "$id" || die "tar failed"
   printf '%s\n' "$out"
 }
@@ -1215,6 +1606,7 @@ cmd_remove() {
   id="$RESOLVED_ID"
   real=$(assert_deletable_prefix "$id") || exit 1
   name=$(resolve_name "$id")
+  print_save_report "$id" >&2
   if [ "$YES" -ne 1 ]; then
     if [ ! -t 0 ]; then
       die "refusing to delete prefix ${id} without --yes when stdin is not a terminal"
@@ -1229,6 +1621,12 @@ cmd_remove() {
   rm -rf -- "$real" || die "could not delete $real"
   remove_managed_links_to "$id"
   printf 'Removed %s\n' "$real"
+}
+
+cmd_saves() {
+  require_args 1 "usage: steamcompat saves QUERY"
+  resolve_unique "${POSITIONAL[0]}" || exit 1
+  print_save_report "$RESOLVED_ID"
 }
 
 compute_selected_stats() {
@@ -1545,7 +1943,7 @@ main() {
   parse_args "$@"
   if [ "$JSON" -eq 1 ] && ! json_allowed; then
     case "$CMD" in
-      help|version|cache|libraries|link|prune|find|path|open|size|orphans|backup|remove)
+      help|version|cache|libraries|link|prune|find|path|open|size|saves|orphans|backup|remove)
         die "--json is only valid with list and doctor"
         ;;
     esac
@@ -1571,8 +1969,11 @@ main() {
       cmd_doctor
       return $?
       ;;
-    list|link|find|path|open|size|orphans|backup|remove|prune)
+    list|link|find|path|open|size|saves|orphans|backup|remove|prune)
       resolve_compat
+      # Name lookups run in command substitutions. Prefetch here so one
+      # Store request is shared with those subshells.
+      prefetch_selected
       ;;
     *)
       die "unknown command: ${CMD}"
@@ -1586,6 +1987,7 @@ main() {
     path) cmd_path ;;
     open) cmd_open ;;
     size) cmd_size ;;
+    saves) cmd_saves ;;
     orphans) cmd_orphans ;;
     backup) cmd_backup ;;
     remove) cmd_remove ;;
