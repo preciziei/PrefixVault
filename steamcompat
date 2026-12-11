@@ -7,19 +7,38 @@ set -u
 set -o pipefail
 unset CDPATH
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 API_URL="https://store.steampowered.com/api/appdetails?appids="
 
 DIR=""
 OFFLINE=0
 YES=0
 SIZES=0
+JSON=0
 CMD=""
 POSITIONAL=()
 API_WARNED=0
 COMPAT_DIR=""
 STEAMAPPS_DIR=""
 LINK_DIR=""
+
+CAND_N=0
+CANDS_READY=0
+SELECTED_N=0
+MATCH_N=0
+SC_N=0
+SC_FILE_N=0
+RESOLVED_LIB=""
+RESOLVED_ID=""
+
+STAT_TOTAL=0
+STAT_INSTALLED=0
+STAT_ORPHANED=0
+STAT_NONSTEAM=0
+STAT_SHARED=0
+STAT_LINKS=0
+STAT_OTHER=0
+STAT_LINKDIRS=0
 
 die() {
   printf 'steamcompat: %s\n' "$1" >&2
@@ -34,7 +53,9 @@ Manage Steam compatdata (Proton prefixes) with real game names.
 
 Commands:
   list                 List prefixes (default; does not change anything)
+  libraries            Prefix counts for every discovered compatdata directory
   link                 List prefixes and create named symlinks
+  prune                Remove stale named symlinks
   find QUERY           Match a partial game name or App ID
   path QUERY           Print one prefix path
   open QUERY           Open one prefix in the file manager
@@ -49,12 +70,21 @@ Options:
   -d, --dir PATH       Compatdata directory (overrides auto-detect)
   --offline            Do not contact the Steam Store API
   -s, --sizes          Add a size column to list and link
+  --json               JSON for list and doctor (an error on other commands)
   -y, --yes            Delete without typing the App ID
   -h, --help           Show this help
   -V, --version        Print version
 
-An exact App ID match wins over partial matches. Names are read from
-appmanifest_APPID.acf, then the local cache, then the Steam Store API.
+Options may be placed before or after the command.
+
+With no --dir and no STEAMCOMPAT_DIR, every existing compatdata library
+is listed together. --dir or STEAMCOMPAT_DIR selects one directory.
+libraries always prints every discovered candidate.
+
+An exact App ID match wins over partial matches. Names come from
+appmanifest_APPID.acf in this library and then other libraries, AppName
+in steamapps/shortcuts.vdf, the local cache, then the Steam Store API.
+Non-Steam shortcut names come from shortcuts.vdf.
 
 Environment:
   STEAMCOMPAT_DIR      Default compatdata directory
@@ -156,22 +186,277 @@ fetch_api_name() {
   printf '%s' "$name"
 }
 
-resolve_name() {
-  local id="$1" name manifest
-  manifest="${STEAMAPPS_DIR}/appmanifest_${id}.acf"
-  if [ -f "$manifest" ]; then
-    name=$(manifest_name "$manifest" || true)
-    if [ -n "$name" ]; then
-      printf '%s' "$name"
+json_escape() {
+  # Escape quotes, backslashes, and control characters so the result is one JSON string body.
+  printf '%s' "$1" | awk '
+    BEGIN {
+      for (i = 1; i < 32; i++) {
+        ORD[sprintf("%c", i)] = i
+      }
+      ORS = ""
+    }
+    { line[NR] = $0 }
+    END {
+      for (n = 1; n <= NR; n++) {
+        if (n > 1) printf "\\n"
+        s = line[n]
+        for (i = 1; i <= length(s); i++) {
+          c = substr(s, i, 1)
+          if (c == "\\") printf "\\\\"
+          else if (c == "\"") printf "\\\""
+          else if (c == "\t") printf "\\t"
+          else if (c == "\r") printf "\\r"
+          else if (c in ORD) {
+            if (ORD[c] == 8) printf "\\b"
+            else if (ORD[c] == 12) printf "\\f"
+            else printf "\\u%04x", ORD[c]
+          } else printf "%s", c
+        }
+      }
+    }
+  '
+}
+
+json_string() {
+  printf '"'
+  json_escape "$1"
+  printf '"'
+}
+
+normalize_path() {
+  local p="$1" out
+  [ -n "$p" ] || return 0
+  while [ "$p" != "/" ] && [ "${p#${p%?}}" = "/" ]; do
+    p="${p%/}"
+  done
+  out=$(printf '%s' "$p" | awk '{ gsub(/\/+/, "/"); printf "%s", $0 }')
+  printf '%s' "$out"
+}
+
+manifest_name_in() {
+  local steamapps="$1" id="$2" manifest name
+  manifest="${steamapps}/appmanifest_${id}.acf"
+  [ -f "$manifest" ] || return 1
+  name=$(manifest_name "$manifest" || true)
+  [ -n "$name" ] || return 1
+  printf '%s' "$name"
+}
+
+steamapps_key() {
+  local d="$1" rp
+  [ -n "$d" ] || return 1
+  if [ -d "$d" ]; then
+    rp=$(portable_realpath "$d") || rp="$d"
+    printf '%s' "$rp"
+  else
+    normalize_path "$d"
+  fi
+}
+
+has_manifest() {
+  local id="$1" i sa
+  if [ -n "$STEAMAPPS_DIR" ] && [ -f "${STEAMAPPS_DIR}/appmanifest_${id}.acf" ]; then
+    return 0
+  fi
+  i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    sa=$(steamapps_key "$(dirname "${CAND_PATHS[$i]}")")
+    if [ -f "${sa}/appmanifest_${id}.acf" ]; then
       return 0
     fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+parse_shortcuts_vdf() {
+  local file="$1"
+  command -v od >/dev/null 2>&1 || return 1
+  [ -r "$file" ] || return 1
+  # -v is required so od does not collapse repeated bytes to *.
+  od -An -tu1 -v "$file" | awk '
+    function read_str(    s, b) {
+      s = ""
+      while (i <= n) {
+        b = bytes[i++] + 0
+        if (b == 0) return s
+        s = s sprintf("%c", b)
+      }
+      return s
+    }
+    function read_u32_ok(    b0, b1, b2, b3) {
+      if (i + 3 > n) return 0
+      b0 = bytes[i++] + 0
+      b1 = bytes[i++] + 0
+      b2 = bytes[i++] + 0
+      b3 = bytes[i++] + 0
+      u32 = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+      return 1
+    }
+    function parse_obj(    type, key, val, appid, appname, has_id, has_name, b0, b1) {
+      has_id = 0
+      has_name = 0
+      appid = 0
+      appname = ""
+      while (i <= n) {
+        type = bytes[i++] + 0
+        if (type == 8) {
+          if (has_id && has_name && appname != "") {
+            gsub(/\t/, " ", appname)
+            gsub(/\r/, "", appname)
+            gsub(/\n/, " ", appname)
+            printf "%.0f\t%s\n", appid + 0, appname
+          }
+          return 0
+        }
+        if (i > n) return 1
+        key = read_str()
+        if (type == 0) {
+          if (parse_obj() != 0) return 1
+        } else if (type == 1) {
+          val = read_str()
+          if (key == "AppName") {
+            appname = val
+            has_name = 1
+          }
+        } else if (type == 2) {
+          if (!read_u32_ok()) return 1
+          if (key == "appid") {
+            appid = u32
+            has_id = 1
+          }
+        } else if (type == 3 || type == 4 || type == 6) {
+          if (i + 3 > n) return 1
+          i += 4
+        } else if (type == 7 || type == 10) {
+          if (i + 7 > n) return 1
+          i += 8
+        } else if (type == 5) {
+          b0 = 1
+          b1 = 1
+          while (i + 1 <= n) {
+            b0 = bytes[i++] + 0
+            b1 = bytes[i++] + 0
+            if (b0 == 0 && b1 == 0) break
+          }
+          if (!(b0 == 0 && b1 == 0)) return 1
+        } else {
+          return 1
+        }
+      }
+      return 1
+    }
+    {
+      for (f = 1; f <= NF; f++) {
+        n++
+        bytes[n] = $f + 0
+      }
+    }
+    END {
+      i = 1
+      if (n < 1) exit 0
+      parse_obj()
+    }
+  '
+}
+
+load_shortcut_file() {
+  local lib="$1" file key i line id name
+  [ -n "$lib" ] || return 0
+  key=$(steamapps_key "$lib")
+  file="${key}/shortcuts.vdf"
+  i=0
+  while [ "$i" -lt "$SC_FILE_N" ]; do
+    if [ "${SC_FILES[$i]}" = "$file" ]; then
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  SC_FILES[$SC_FILE_N]="$file"
+  SC_FILE_N=$((SC_FILE_N + 1))
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    id=${line%%$'\t'*}
+    name=${line#*$'\t'}
+    [ -n "$id" ] || continue
+    [ "$id" != "$line" ] || continue
+    [ -n "$name" ] || continue
+    SC_LIB[$SC_N]="$key"
+    SC_ID[$SC_N]="$id"
+    SC_NAME[$SC_N]="$name"
+    SC_N=$((SC_N + 1))
+  done < <(parse_shortcuts_vdf "$file" || true)
+}
+
+ensure_shortcuts() {
+  local i sa
+  if [ -n "$STEAMAPPS_DIR" ]; then
+    load_shortcut_file "$STEAMAPPS_DIR"
+  fi
+  i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    sa=$(dirname "${CAND_PATHS[$i]}")
+    load_shortcut_file "$sa"
+    i=$((i + 1))
+  done
+}
+
+shortcut_name() {
+  local id="$1" prefer="$2" i
+  ensure_shortcuts
+  i=0
+  while [ "$i" -lt "$SC_N" ]; do
+    if [ "${SC_ID[$i]}" = "$id" ] && [ "${SC_LIB[$i]}" = "$prefer" ]; then
+      printf '%s' "${SC_NAME[$i]}"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  i=0
+  while [ "$i" -lt "$SC_N" ]; do
+    if [ "${SC_ID[$i]}" = "$id" ] && [ "${SC_LIB[$i]}" != "$prefer" ]; then
+      printf '%s' "${SC_NAME[$i]}"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+resolve_name() {
+  local id="$1" name i sa prefer
+  name=$(manifest_name_in "$STEAMAPPS_DIR" "$id" || true)
+  if [ -n "$name" ]; then
+    printf '%s' "$name"
+    return 0
+  fi
+  i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    sa=$(steamapps_key "$(dirname "${CAND_PATHS[$i]}")")
+    if [ "$sa" != "$STEAMAPPS_DIR" ]; then
+      name=$(manifest_name_in "$sa" "$id" || true)
+      if [ -n "$name" ]; then
+        printf '%s' "$name"
+        return 0
+      fi
+    fi
+    i=$((i + 1))
+  done
+  prefer=$(steamapps_key "$STEAMAPPS_DIR")
+  name=$(shortcut_name "$id" "$prefer" || true)
+  if [ -n "$name" ]; then
+    printf '%s' "$name"
+    return 0
   fi
   name=$(cache_get "$id" || true)
   if [ -n "$name" ]; then
     printf '%s' "$name"
     return 0
   fi
-  if [ "$OFFLINE" -eq 0 ]; then
+  if [ "$OFFLINE" -eq 0 ] && [ "$id" != "0" ] && ! is_nonsteam_id "$id"; then
     if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
       name=$(fetch_api_name "$id" || true)
       sleep 0.3
@@ -284,68 +569,123 @@ vdf_compat_dirs() {
   done < <(sed -n 's/.*"path"[[:space:]]*"\([^"]*\)".*/\1/p' "$vdf")
 }
 
-all_candidates() {
-  local c
-  while IFS= read -r c || [ -n "$c" ]; do
-    [ -n "$c" ] || continue
-    printf '%s\n' "$c"
-    vdf_compat_dirs "$(dirname "$c")"
-  done < <(base_candidates) | awk 'NF && !seen[$0]++'
-}
-
-detect_compat_dir() {
-  local c best="" best_n=-1 n
-  while IFS= read -r c || [ -n "$c" ]; do
-    [ -n "$c" ] || continue
-    [ -d "$c" ] || continue
-    n=$(count_prefixes "$c")
-    if [ "$n" -gt "$best_n" ]; then
-      best_n=$n
-      best=$c
+add_candidate() {
+  local raw="$1" key i
+  [ -n "$raw" ] || return 0
+  raw=$(normalize_path "$raw")
+  [ -n "$raw" ] || return 0
+  if [ -d "$raw" ] || [ -e "$raw" ]; then
+    key=$(portable_realpath "$raw") || key="$raw"
+  else
+    key="$raw"
+  fi
+  i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    if [ "${CAND_PATHS[$i]}" = "$key" ]; then
+      return 0
     fi
-  done < <(all_candidates)
-  [ -n "$best" ] || return 1
-  portable_realpath "$best"
+    i=$((i + 1))
+  done
+  CAND_PATHS[$CAND_N]="$key"
+  CAND_N=$((CAND_N + 1))
 }
 
-try_resolve_compat() {
-  local chosen=""
-  COMPAT_DIR=""
-  STEAMAPPS_DIR=""
-  LINK_DIR=""
+ensure_candidates() {
+  local c p
+  [ "$CANDS_READY" -eq 1 ] && return 0
+  CAND_N=0
+  while IFS= read -r c || [ -n "$c" ]; do
+    [ -n "$c" ] || continue
+    add_candidate "$c"
+    while IFS= read -r p || [ -n "$p" ]; do
+      [ -n "$p" ] || continue
+      add_candidate "$p"
+    done < <(vdf_compat_dirs "$(dirname "$c")")
+  done < <(base_candidates)
+  CANDS_READY=1
+}
+
+any_existing_candidate() {
+  local i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    if [ -d "${CAND_PATHS[$i]}" ]; then
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+activate_library() {
+  local chosen="$1"
+  COMPAT_DIR="$chosen"
+  STEAMAPPS_DIR=$(dirname "$COMPAT_DIR")
+  LINK_DIR="${STEAMAPPS_DIR}/compatdata_named"
+  if [ "$COMPAT_DIR" = "/" ] || [ "$STEAMAPPS_DIR" = "/" ]; then
+    COMPAT_DIR=""
+    STEAMAPPS_DIR=""
+    LINK_DIR=""
+    return 1
+  fi
+  return 0
+}
+
+is_selected() {
+  local p="$1" i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    if [ "${SELECTED_PATHS[$i]}" = "$p" ]; then
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+select_libraries() {
+  local chosen="" rp i
+  SELECTED_N=0
   if [ -n "$DIR" ]; then
     chosen="$DIR"
   elif [ -n "${STEAMCOMPAT_DIR:-}" ]; then
     chosen="$STEAMCOMPAT_DIR"
   else
-    chosen=$(detect_compat_dir || true)
+    i=0
+    while [ "$i" -lt "$CAND_N" ]; do
+      if [ -d "${CAND_PATHS[$i]}" ]; then
+        SELECTED_PATHS[$SELECTED_N]="${CAND_PATHS[$i]}"
+        SELECTED_N=$((SELECTED_N + 1))
+      fi
+      i=$((i + 1))
+    done
+    [ "$SELECTED_N" -gt 0 ] && return 0
+    return 1
   fi
   if [ -z "$chosen" ] || [ ! -d "$chosen" ]; then
     return 1
   fi
-  COMPAT_DIR=$(portable_realpath "$chosen") || return 1
-  if [ "$COMPAT_DIR" = "/" ]; then
-    COMPAT_DIR=""
+  rp=$(portable_realpath "$chosen") || return 1
+  if [ "$rp" = "/" ] || [ "$(dirname "$rp")" = "/" ]; then
     return 1
   fi
-  STEAMAPPS_DIR=$(dirname "$COMPAT_DIR")
-  if [ "$STEAMAPPS_DIR" = "/" ]; then
-    COMPAT_DIR=""
-    return 1
+  SELECTED_PATHS[0]="$rp"
+  SELECTED_N=1
+  activate_library "$rp"
+}
+
+die_no_library() {
+  if [ -n "$DIR" ]; then
+    die "compatdata directory not found: $DIR"
   fi
-  LINK_DIR="${STEAMAPPS_DIR}/compatdata_named"
-  return 0
+  if [ -n "${STEAMCOMPAT_DIR:-}" ]; then
+    die "compatdata directory not found: $STEAMCOMPAT_DIR"
+  fi
+  die "could not find a Steam compatdata directory. Pass --dir or set STEAMCOMPAT_DIR."
 }
 
 resolve_compat() {
-  if ! try_resolve_compat; then
-    if [ -n "$DIR" ]; then
-      die "compatdata directory not found: $DIR"
-    fi
-    if [ -n "${STEAMCOMPAT_DIR:-}" ]; then
-      die "compatdata directory not found: $STEAMCOMPAT_DIR"
-    fi
-    die "could not find a Steam compatdata directory. Pass --dir or set STEAMCOMPAT_DIR."
+  ensure_candidates
+  if ! select_libraries; then
+    die_no_library
   fi
 }
 
@@ -379,57 +719,78 @@ escape_glob() {
   '
 }
 
+add_match() {
+  MATCH_LIBS[$MATCH_N]="$1"
+  MATCH_IDS[$MATCH_N]="$2"
+  MATCH_N=$((MATCH_N + 1))
+}
+
 collect_matches() {
-  local query="$1" qlower pattern id name nlower
+  local query="$1" qlower pattern id name nlower i exact=0
+  MATCH_N=0
   [ -n "$query" ] || return 1
-  if [[ "$query" =~ ^[0-9]+$ ]] && [ -d "${COMPAT_DIR}/${query}" ]; then
-    printf '%s\n' "$query"
-    return 0
+  if [[ "$query" =~ ^[0-9]+$ ]]; then
+    i=0
+    while [ "$i" -lt "$SELECTED_N" ]; do
+      if [ -d "${SELECTED_PATHS[$i]}/${query}" ]; then
+        add_match "${SELECTED_PATHS[$i]}" "$query"
+        exact=1
+      fi
+      i=$((i + 1))
+    done
+    if [ "$exact" -eq 1 ]; then
+      return 0
+    fi
   fi
   qlower=$(printf '%s' "$query" | tr '[:upper:]' '[:lower:]')
   pattern=$(escape_glob "$qlower")
-  while IFS= read -r id || [ -n "$id" ]; do
-    [ -n "$id" ] || continue
-    if [[ "$query" =~ ^[0-9]+$ ]]; then
-      case "$id" in
-        *"$query"*)
-          printf '%s\n' "$id"
-          continue
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      if [[ "$query" =~ ^[0-9]+$ ]]; then
+        case "$id" in
+          *"$query"*)
+            add_match "$COMPAT_DIR" "$id"
+            continue
+            ;;
+        esac
+      fi
+      name=$(resolve_name "$id")
+      nlower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+      case "$nlower" in
+        *"$pattern"*)
+          add_match "$COMPAT_DIR" "$id"
           ;;
       esac
-    fi
-    name=$(resolve_name "$id")
-    nlower=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
-    case "$nlower" in
-      *"$pattern"*)
-        printf '%s\n' "$id"
-        ;;
-    esac
-  done < <(list_appids)
+    done < <(list_appids)
+    i=$((i + 1))
+  done
+  [ "$MATCH_N" -gt 0 ]
 }
 
 resolve_unique() {
-  local query="$1" matches count=0 id one=""
+  local query="$1" i name
   [ -n "$query" ] || die "query must not be empty"
-  matches=$(collect_matches "$query" || true)
-  if [ -z "$matches" ]; then
+  if ! collect_matches "$query"; then
     printf 'steamcompat: no prefix matches: %s\n' "$query" >&2
     return 1
   fi
-  while IFS= read -r id || [ -n "$id" ]; do
-    [ -n "$id" ] || continue
-    count=$((count + 1))
-    one=$id
-  done < <(printf '%s\n' "$matches")
-  if [ "$count" -ne 1 ]; then
+  if [ "$MATCH_N" -ne 1 ]; then
     printf 'steamcompat: ambiguous query: %s\n' "$query" >&2
-    while IFS= read -r id || [ -n "$id" ]; do
-      [ -n "$id" ] || continue
-      printf '  %s  %s\n' "$id" "$(resolve_name "$id")" >&2
-    done < <(printf '%s\n' "$matches")
+    i=0
+    while [ "$i" -lt "$MATCH_N" ]; do
+      activate_library "${MATCH_LIBS[$i]}"
+      name=$(resolve_name "${MATCH_IDS[$i]}")
+      printf '  %s  %s\n' "${MATCH_LIBS[$i]}/${MATCH_IDS[$i]}" "$name" >&2
+      i=$((i + 1))
+    done
     return 1
   fi
-  printf '%s\n' "$one"
+  RESOLVED_LIB="${MATCH_LIBS[0]}"
+  RESOLVED_ID="${MATCH_IDS[0]}"
+  activate_library "$RESOLVED_LIB"
 }
 
 is_orphan() {
@@ -438,7 +799,9 @@ is_orphan() {
   if is_nonsteam_id "$id"; then
     return 1
   fi
-  [ -f "${STEAMAPPS_DIR}/appmanifest_${id}.acf" ] && return 1
+  if has_manifest "$id"; then
+    return 1
+  fi
   return 0
 }
 
@@ -453,6 +816,11 @@ print_table_header() {
   fi
 }
 
+print_size_header_wide() {
+  printf '%-12s | %-8s | %s | %s\n' "APP ID" "SIZE" "GAME NAME" "LIBRARY"
+  printf '%-12s-+-%-8s-+-%s-+-%s\n' "------------" "--------" "----------------------------------------" "----------------------------------------"
+}
+
 print_row() {
   local id="$1" name="$2" kb
   if [ "$SIZES" -eq 1 ]; then
@@ -460,6 +828,16 @@ print_row() {
     printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$name"
   else
     printf '%-12s | %s\n' "$id" "$name"
+  fi
+}
+
+open_library_section() {
+  local index="$1"
+  if [ "$SELECTED_N" -gt 1 ]; then
+    if [ "$index" -gt 0 ]; then
+      printf '\n'
+    fi
+    printf '%s\n' "$COMPAT_DIR"
   fi
 }
 
@@ -512,6 +890,32 @@ place_link() {
   ln -s -- "${COMPAT_DIR}/${id}" "$dest" || die "could not create symlink $dest"
 }
 
+prune_current_library() {
+  local entry target id base name safe keep
+  [ -d "$LINK_DIR" ] || return 0
+  for entry in "$LINK_DIR"/*; do
+    [ -L "$entry" ] || continue
+    if ! is_managed_link "$entry"; then
+      continue
+    fi
+    target=$(readlink "$entry" || true)
+    id=$(basename "$target")
+    base=$(basename "$entry")
+    keep=0
+    if [[ "$id" =~ ^[0-9]+$ ]] && [ -d "${COMPAT_DIR}/${id}" ]; then
+      name=$(resolve_name "$id")
+      safe=$(sanitize_name "$name")
+      if [ "$base" = "$safe" ] || [ "$base" = "${safe} (${id})" ]; then
+        keep=1
+      fi
+    fi
+    if [ "$keep" -eq 0 ]; then
+      rm -- "$entry" || die "could not remove symlink $entry"
+      printf '%s\n' "$entry"
+    fi
+  done
+}
+
 assert_deletable_prefix() {
   local id="$1" path real parent
   [[ "$id" =~ ^[0-9]+$ ]] || die "invalid app id"
@@ -543,60 +947,154 @@ require_args_range() {
   fi
 }
 
+cmd_libraries() {
+  local i n
+  require_args 0 "usage: steamcompat libraries"
+  ensure_candidates
+  if ! any_existing_candidate; then
+    die "could not find a Steam compatdata directory. Pass --dir or set STEAMCOMPAT_DIR."
+  fi
+  printf '%s\n' "PREFIXES | COMPATDATA"
+  i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    n=$(count_prefixes "${CAND_PATHS[$i]}")
+    printf '%-8s | %s\n' "$n" "${CAND_PATHS[$i]}"
+    i=$((i + 1))
+  done
+}
+
+cmd_list_json() {
+  local i id first=1
+  printf '['
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      if [ "$first" -eq 0 ]; then
+        printf ','
+      fi
+      first=0
+      printf '{"appid":"%s","name":"%s","path":"%s","library":"%s"' \
+        "$id" \
+        "$(json_escape "$(resolve_name "$id")")" \
+        "$(json_escape "${COMPAT_DIR}/${id}")" \
+        "$(json_escape "$COMPAT_DIR")"
+      if [ "$SIZES" -eq 1 ]; then
+        printf ',"kb":%s' "$(prefix_kb "$id")"
+      fi
+      printf '}'
+    done < <(list_appids)
+    i=$((i + 1))
+  done
+  printf ']\n'
+}
+
 cmd_list() {
-  local id
+  local i id
   require_args 0 "usage: steamcompat list"
-  print_table_header "$SIZES"
-  while IFS= read -r id || [ -n "$id" ]; do
-    [ -n "$id" ] || continue
-    print_row "$id" "$(resolve_name "$id")"
-  done < <(list_appids)
+  if [ "$JSON" -eq 1 ]; then
+    cmd_list_json
+    return 0
+  fi
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    open_library_section "$i"
+    print_table_header "$SIZES"
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      print_row "$id" "$(resolve_name "$id")"
+    done < <(list_appids)
+    i=$((i + 1))
+  done
 }
 
 cmd_link() {
-  local id name
+  local i id name
   require_args 0 "usage: steamcompat link"
-  mkdir -p "$LINK_DIR" || die "cannot create $LINK_DIR"
-  print_table_header "$SIZES"
-  while IFS= read -r id || [ -n "$id" ]; do
-    [ -n "$id" ] || continue
-    name=$(resolve_name "$id")
-    print_row "$id" "$name"
-    remove_managed_links_to "$id"
-    place_link "$id" "$name"
-  done < <(list_appids)
-  printf '\nShortcuts created in: %s\n' "$LINK_DIR"
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || die "cannot use library ${SELECTED_PATHS[$i]}"
+    mkdir -p "$LINK_DIR" || die "cannot create $LINK_DIR"
+    open_library_section "$i"
+    print_table_header "$SIZES"
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      name=$(resolve_name "$id")
+      print_row "$id" "$name"
+      remove_managed_links_to "$id"
+      place_link "$id" "$name"
+    done < <(list_appids)
+    prune_current_library
+    printf '\nShortcuts created in: %s\n' "$LINK_DIR"
+    i=$((i + 1))
+  done
+}
+
+cmd_prune() {
+  local i
+  require_args 0 "usage: steamcompat prune"
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    prune_current_library
+    i=$((i + 1))
+  done
 }
 
 cmd_find() {
-  local query matches id
+  local query i
   require_args 1 "usage: steamcompat find QUERY"
   query="${POSITIONAL[0]}"
   [ -n "$query" ] || die "query must not be empty"
-  matches=$(collect_matches "$query" || true)
-  if [ -z "$matches" ]; then
+  if ! collect_matches "$query"; then
     printf 'steamcompat: no prefix matches: %s\n' "$query" >&2
     return 1
   fi
-  print_table_header "$SIZES"
-  while IFS= read -r id || [ -n "$id" ]; do
-    [ -n "$id" ] || continue
-    print_row "$id" "$(resolve_name "$id")"
-  done < <(printf '%s\n' "$matches")
+  if [ "$SELECTED_N" -le 1 ]; then
+    activate_library "${MATCH_LIBS[0]}"
+    print_table_header "$SIZES"
+    i=0
+    while [ "$i" -lt "$MATCH_N" ]; do
+      activate_library "${MATCH_LIBS[$i]}"
+      print_row "${MATCH_IDS[$i]}" "$(resolve_name "${MATCH_IDS[$i]}")"
+      i=$((i + 1))
+    done
+    return 0
+  fi
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    open_library_section "$i"
+    print_table_header "$SIZES"
+    print_matches_for_library "$COMPAT_DIR"
+    i=$((i + 1))
+  done
+}
+
+print_matches_for_library() {
+  local lib="$1" i
+  i=0
+  while [ "$i" -lt "$MATCH_N" ]; do
+    if [ "${MATCH_LIBS[$i]}" = "$lib" ]; then
+      print_row "${MATCH_IDS[$i]}" "$(resolve_name "${MATCH_IDS[$i]}")"
+    fi
+    i=$((i + 1))
+  done
 }
 
 cmd_path() {
-  local id
   require_args 1 "usage: steamcompat path QUERY"
-  id=$(resolve_unique "${POSITIONAL[0]}") || exit 1
-  printf '%s\n' "${COMPAT_DIR}/${id}"
+  resolve_unique "${POSITIONAL[0]}" || exit 1
+  printf '%s\n' "${RESOLVED_LIB}/${RESOLVED_ID}"
 }
 
 cmd_open() {
-  local id path opener
+  local path opener
   require_args 1 "usage: steamcompat open QUERY"
-  id=$(resolve_unique "${POSITIONAL[0]}") || exit 1
-  path="${COMPAT_DIR}/${id}"
+  resolve_unique "${POSITIONAL[0]}" || exit 1
+  path="${RESOLVED_LIB}/${RESOLVED_ID}"
   case "$(uname -s)" in
     Darwin) opener="open" ;;
     *) opener="xdg-open" ;;
@@ -608,39 +1106,67 @@ cmd_open() {
 }
 
 cmd_size() {
-  local id kb tmp
+  local kb tmp id lib i
   require_args_range 0 1 "usage: steamcompat size [QUERY]"
-  print_table_header 1
+  if [ "$SELECTED_N" -gt 1 ]; then
+    print_size_header_wide
+  else
+    print_table_header 1
+  fi
   if [ "${#POSITIONAL[@]}" -eq 1 ]; then
-    id=$(resolve_unique "${POSITIONAL[0]}") || exit 1
-    kb=$(prefix_kb "$id")
-    printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$(resolve_name "$id")"
+    resolve_unique "${POSITIONAL[0]}" || exit 1
+    kb=$(prefix_kb "$RESOLVED_ID")
+    if [ "$SELECTED_N" -gt 1 ]; then
+      printf '%-12s | %-8s | %s | %s\n' \
+        "$RESOLVED_ID" "$(human_kb "$kb")" "$(resolve_name "$RESOLVED_ID")" "$RESOLVED_LIB"
+    else
+      printf '%-12s | %-8s | %s\n' \
+        "$RESOLVED_ID" "$(human_kb "$kb")" "$(resolve_name "$RESOLVED_ID")"
+    fi
     return 0
   fi
   tmp=$(mktemp "${TMPDIR:-/tmp}/steamcompat-sizes.XXXXXX") || die "could not create a temporary file"
-  while IFS= read -r id || [ -n "$id" ]; do
-    [ -n "$id" ] || continue
-    kb=$(prefix_kb "$id")
-    printf '%s\t%s\n' "$kb" "$id" >> "$tmp"
-  done < <(list_appids)
-  sort -nr "$tmp" | while IFS=$(printf '\t') read -r kb id; do
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      kb=$(prefix_kb "$id")
+      printf '%s\t%s\t%s\n' "$kb" "$id" "$COMPAT_DIR" >> "$tmp"
+    done < <(list_appids)
+    i=$((i + 1))
+  done
+  sort -nr "$tmp" | while IFS=$(printf '\t') read -r kb id lib; do
     [ -n "${id:-}" ] || continue
-    printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$(resolve_name "$id")"
+    if [ "$SELECTED_N" -gt 1 ]; then
+      [ -n "${lib:-}" ] || continue
+      activate_library "$lib"
+      printf '%-12s | %-8s | %s | %s\n' "$id" "$(human_kb "$kb")" "$(resolve_name "$id")" "$lib"
+    else
+      activate_library "${SELECTED_PATHS[0]}"
+      printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$(resolve_name "$id")"
+    fi
   done
   rm -f -- "$tmp"
 }
 
 cmd_orphans() {
-  local id found=0
+  local i id found=0
   require_args 0 "usage: steamcompat orphans"
-  print_table_header "$SIZES"
-  while IFS= read -r id || [ -n "$id" ]; do
-    [ -n "$id" ] || continue
-    if is_orphan "$id"; then
-      found=1
-      print_row "$id" "$(resolve_name "$id")"
-    fi
-  done < <(list_appids)
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    open_library_section "$i"
+    print_table_header "$SIZES"
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      if is_orphan "$id"; then
+        found=1
+        print_row "$id" "$(resolve_name "$id")"
+      fi
+    done < <(list_appids)
+    i=$((i + 1))
+  done
   if [ "$found" -eq 0 ]; then
     printf 'No orphaned prefixes.\n' >&2
   fi
@@ -655,7 +1181,8 @@ cmd_backup() {
   else
     dest="."
   fi
-  id=$(resolve_unique "$query") || exit 1
+  resolve_unique "$query" || exit 1
+  id="$RESOLVED_ID"
   if [ -L "${COMPAT_DIR}/${id}" ]; then
     die "refusing to archive a symlinked prefix: ${COMPAT_DIR}/${id}"
   fi
@@ -684,7 +1211,8 @@ cmd_remove() {
   local query id real answer name
   require_args 1 "usage: steamcompat remove QUERY"
   query="${POSITIONAL[0]}"
-  id=$(resolve_unique "$query") || exit 1
+  resolve_unique "$query" || exit 1
+  id="$RESOLVED_ID"
   real=$(assert_deletable_prefix "$id") || exit 1
   name=$(resolve_name "$id")
   if [ "$YES" -ne 1 ]; then
@@ -703,9 +1231,140 @@ cmd_remove() {
   printf 'Removed %s\n' "$real"
 }
 
-cmd_doctor() {
-  local status=0 c cf dir total=0 installed=0 orphaned=0 nonsteam=0 shared=0 id
-  local links=0 other=0 entry found_any=0 jqv
+compute_selected_stats() {
+  local i id entry
+  STAT_TOTAL=0
+  STAT_INSTALLED=0
+  STAT_ORPHANED=0
+  STAT_NONSTEAM=0
+  STAT_SHARED=0
+  STAT_LINKS=0
+  STAT_OTHER=0
+  STAT_LINKDIRS=0
+  i=0
+  while [ "$i" -lt "$SELECTED_N" ]; do
+    activate_library "${SELECTED_PATHS[$i]}" || { i=$((i + 1)); continue; }
+    while IFS= read -r id || [ -n "$id" ]; do
+      [ -n "$id" ] || continue
+      STAT_TOTAL=$((STAT_TOTAL + 1))
+      if [ "$id" = "0" ]; then
+        STAT_SHARED=$((STAT_SHARED + 1))
+      elif is_nonsteam_id "$id"; then
+        STAT_NONSTEAM=$((STAT_NONSTEAM + 1))
+      elif has_manifest "$id"; then
+        STAT_INSTALLED=$((STAT_INSTALLED + 1))
+      else
+        STAT_ORPHANED=$((STAT_ORPHANED + 1))
+      fi
+    done < <(list_appids)
+    if [ -d "$LINK_DIR" ]; then
+      STAT_LINKDIRS=$((STAT_LINKDIRS + 1))
+      for entry in "$LINK_DIR"/*; do
+        if [ -L "$entry" ] && is_managed_link "$entry"; then
+          STAT_LINKS=$((STAT_LINKS + 1))
+        elif [ -e "$entry" ] || [ -L "$entry" ]; then
+          STAT_OTHER=$((STAT_OTHER + 1))
+        fi
+      done
+    fi
+    i=$((i + 1))
+  done
+}
+
+print_symlink_summary() {
+  if [ "$STAT_LINKDIRS" -eq 0 ]; then
+    printf 'named symlinks: directory not created\n'
+  else
+    printf 'named symlinks: %s managed, %s other entries\n' "$STAT_LINKS" "$STAT_OTHER"
+  fi
+}
+
+json_tool_object() {
+  local bin="$1" with_version="$2" ver
+  if command -v "$bin" >/dev/null 2>&1; then
+    if [ "$with_version" -eq 1 ]; then
+      ver=$("$bin" --version 2>&1 || true)
+      ver=${ver%%$'\n'*}
+      printf '{"ok":true,"version":%s}' "$(json_string "$ver")"
+    else
+      printf '{"ok":true}'
+    fi
+    return 0
+  fi
+  printf '{"ok":false}'
+  return 1
+}
+
+cmd_doctor_json() {
+  local status=0 i path sel cf dir writable entries off
+  ensure_candidates
+  select_libraries || true
+  if [ "$SELECTED_N" -eq 0 ]; then
+    status=1
+  fi
+  compute_selected_stats
+  printf '{'
+  printf '"version":%s' "$(json_string "$VERSION")"
+  printf ',"jq":'
+  if ! json_tool_object jq 1; then
+    status=1
+  fi
+  printf ',"curl":'
+  if ! json_tool_object curl 0; then
+    status=1
+  fi
+  printf ',"tar":'
+  if ! json_tool_object tar 0; then
+    status=1
+  fi
+  printf ',"libraries":['
+  i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    path="${CAND_PATHS[$i]}"
+    if [ "$i" -gt 0 ]; then
+      printf ','
+    fi
+    if is_selected "$path"; then
+      sel="true"
+    else
+      sel="false"
+    fi
+    printf '{"path":%s,"prefixes":%s,"selected":%s}' \
+      "$(json_string "$path")" \
+      "$(count_prefixes "$path")" \
+      "$sel"
+    i=$((i + 1))
+  done
+  printf '],"prefixes":{"total":%s,"installed":%s,"orphaned":%s,"non_steam":%s,"shared":%s}' \
+    "$STAT_TOTAL" "$STAT_INSTALLED" "$STAT_ORPHANED" "$STAT_NONSTEAM" "$STAT_SHARED"
+  printf ',"symlinks":{"managed":%s,"other":%s}' "$STAT_LINKS" "$STAT_OTHER"
+  cf=$(cache_file)
+  dir=$(dirname "$cf")
+  if mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; then
+    writable="true"
+  else
+    writable="false"
+    status=1
+  fi
+  entries=0
+  if [ -f "$cf" ]; then
+    entries=$(awk 'NF { n++ } END { print n+0 }' "$cf")
+  fi
+  printf ',"cache":{"path":%s,"writable":%s,"entries":%s}' \
+    "$(json_string "$cf")" "$writable" "$entries"
+  if [ "$OFFLINE" -eq 1 ]; then
+    off="true"
+  else
+    off="false"
+  fi
+  printf ',"offline":%s}\n' "$off"
+  return "$status"
+}
+
+cmd_doctor_text() {
+  local status=0 i c cf dir found_any=0
+  ensure_candidates
+  select_libraries || true
   printf 'steamcompat %s\n' "$VERSION"
   if command -v jq >/dev/null 2>&1; then
     jqv=$(jq --version 2>&1 || true)
@@ -728,19 +1387,22 @@ cmd_doctor() {
     status=1
   fi
   printf 'candidates:\n'
-  while IFS= read -r c || [ -n "$c" ]; do
-    [ -n "$c" ] || continue
+  found_any=0
+  i=0
+  while [ "$i" -lt "$CAND_N" ]; do
+    c="${CAND_PATHS[$i]}"
     if [ -d "$c" ]; then
       found_any=1
       printf '  found (%s prefixes) %s\n' "$(count_prefixes "$c")" "$c"
     else
       printf '  missing %s\n' "$c"
     fi
-  done < <(all_candidates)
+    i=$((i + 1))
+  done
   if [ "$found_any" -eq 0 ]; then
     printf '  (none found)\n'
   fi
-  if ! try_resolve_compat; then
+  if [ "$SELECTED_N" -eq 0 ]; then
     printf 'active compatdata: not found\n'
     if [ -n "$DIR" ]; then
       printf '  --dir %s\n' "$DIR"
@@ -748,37 +1410,24 @@ cmd_doctor() {
       printf '  STEAMCOMPAT_DIR %s\n' "$STEAMCOMPAT_DIR"
     fi
     status=1
-  else
+  elif [ "$SELECTED_N" -eq 1 ]; then
+    activate_library "${SELECTED_PATHS[0]}"
     printf 'active compatdata: %s\n' "$COMPAT_DIR"
     printf 'steamapps: %s\n' "$STEAMAPPS_DIR"
     printf 'named links: %s\n' "$LINK_DIR"
-    while IFS= read -r id || [ -n "$id" ]; do
-      [ -n "$id" ] || continue
-      total=$((total + 1))
-      if [ "$id" = "0" ]; then
-        shared=$((shared + 1))
-      elif is_nonsteam_id "$id"; then
-        nonsteam=$((nonsteam + 1))
-      elif [ -f "${STEAMAPPS_DIR}/appmanifest_${id}.acf" ]; then
-        installed=$((installed + 1))
-      else
-        orphaned=$((orphaned + 1))
-      fi
-    done < <(list_appids)
+  else
+    printf 'active compatdata:\n'
+    i=0
+    while [ "$i" -lt "$SELECTED_N" ]; do
+      printf '  %s\n' "${SELECTED_PATHS[$i]}"
+      i=$((i + 1))
+    done
+  fi
+  if [ "$SELECTED_N" -gt 0 ]; then
+    compute_selected_stats
     printf 'prefixes: %s (installed %s, orphaned %s, non-steam %s, shared %s)\n' \
-      "$total" "$installed" "$orphaned" "$nonsteam" "$shared"
-    if [ -d "$LINK_DIR" ]; then
-      for entry in "$LINK_DIR"/*; do
-        if [ -L "$entry" ] && is_managed_link "$entry"; then
-          links=$((links + 1))
-        elif [ -e "$entry" ] || [ -L "$entry" ]; then
-          other=$((other + 1))
-        fi
-      done
-      printf 'named symlinks: %s managed, %s other entries\n' "$links" "$other"
-    else
-      printf 'named symlinks: directory not created\n'
-    fi
+      "$STAT_TOTAL" "$STAT_INSTALLED" "$STAT_ORPHANED" "$STAT_NONSTEAM" "$STAT_SHARED"
+    print_symlink_summary
   fi
   cf=$(cache_file)
   printf 'cache: %s\n' "$cf"
@@ -798,6 +1447,14 @@ cmd_doctor() {
     printf 'mode: online\n'
   fi
   return "$status"
+}
+
+cmd_doctor() {
+  if [ "$JSON" -eq 1 ]; then
+    cmd_doctor_json
+    return $?
+  fi
+  cmd_doctor_text
 }
 
 cmd_cache() {
@@ -834,6 +1491,10 @@ parse_args() {
         ;;
       -s|--sizes)
         SIZES=1
+        shift
+        ;;
+      --json)
+        JSON=1
         shift
         ;;
       -h|--help)
@@ -873,8 +1534,22 @@ parse_args() {
   fi
 }
 
+json_allowed() {
+  case "$CMD" in
+    list|doctor) return 0 ;;
+  esac
+  return 1
+}
+
 main() {
   parse_args "$@"
+  if [ "$JSON" -eq 1 ] && ! json_allowed; then
+    case "$CMD" in
+      help|version|cache|libraries|link|prune|find|path|open|size|orphans|backup|remove)
+        die "--json is only valid with list and doctor"
+        ;;
+    esac
+  fi
   case "$CMD" in
     help)
       usage
@@ -888,11 +1563,15 @@ main() {
       cmd_cache
       return $?
       ;;
+    libraries)
+      cmd_libraries
+      return $?
+      ;;
     doctor)
       cmd_doctor
       return $?
       ;;
-    list|link|find|path|open|size|orphans|backup|remove)
+    list|link|find|path|open|size|orphans|backup|remove|prune)
       resolve_compat
       ;;
     *)
@@ -902,6 +1581,7 @@ main() {
   case "$CMD" in
     list) cmd_list ;;
     link) cmd_link ;;
+    prune) cmd_prune ;;
     find) cmd_find ;;
     path) cmd_path ;;
     open) cmd_open ;;
