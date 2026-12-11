@@ -1,0 +1,39 @@
+name: homebrew
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  formula:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checksum the tag archive
+        id: sha
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          url="https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz"
+          sha=$(curl -fsSL "$url" | sha256sum | awk '{print $1}')
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: preciziei/homebrew-tools
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tools
+      - name: Update the formula and push
+        env:
+          URL: ${{ steps.sha.outputs.url }}
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          formula=homebrew-tools/Formula/steamcompat.rb
+          sed -i -E "s#^  url \".*\"#  url \"$URL\"#" "$formula"
+          sed -i -E "s#^  sha256 \".*\"#  sha256 \"$SHA\"#" "$formula"
+          git -C homebrew-tools add Formula/steamcompat.rb
+          git -C homebrew-tools diff --cached --quiet && exit 0
+          git -C homebrew-tools -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "steamcompat ${GITHUB_REF_NAME#v}"
+          git -C homebrew-tools push
