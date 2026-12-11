@@ -7,7 +7,7 @@ Running `steamcompat` only lists prefixes. `steamcompat link` is the step that c
 ## Install
 
 ```sh
-brew tap YOUR_USER/tools
+brew tap preciziei/tools
 brew install steamcompat
 ```
 
@@ -77,9 +77,7 @@ Manifests are read from the parent of the chosen compatdata directory.
 
 ## Before you publish
 
-- Replace `YOUR_USER` in this README with your GitHub username.
-- In the `homebrew-tools` tap, replace `YOUR_USER` in `README.md` and in `Formula/steamcompat.rb` (`homepage` and `url`).
-- Replace `REPLACE_WITH_SHA256` in `Formula/steamcompat.rb` with the sha256 of the `v1.0.0` source tarball.
+`Formula/steamcompat.rb` in the `homebrew-tools` tap still has `REPLACE_WITH_SHA256`. Set that to the sha256 of the `v1.0.0` source tarball after the tag is on GitHub.
 
 ## License
 
