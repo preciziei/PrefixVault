@@ -40,6 +40,7 @@ HOME="$TMP/home"
 XDG_CACHE_HOME="$TMP/xdg-cache"
 export HOME XDG_CACHE_HOME
 unset STEAMCOMPAT_DIR || true
+unset STEAMCOMPAT_HYPERLINKS || true
 unset CDPATH || true
 mkdir -p "$HOME" "$XDG_CACHE_HOME"
 
@@ -845,5 +846,78 @@ fi
 printf '424242\tLegacy Name\n' >"$XDG_CACHE_HOME/steamcompat/names.tsv"
 PATH="$BIN:$PATH" invoke --dir "$STALE/compatdata" list
 assert_row "424242" "Legacy Name" "offline list ignored a legacy cache row"
+
+# --- hyperlinks ------------------------------------------------------------
+
+file_uri_of() {
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN {
+      safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~/-"
+      for (i = 1; i < 256; i++) ORD[sprintf("%c", i)] = i
+      ORS = ""
+      printf "file://"
+    }
+    {
+      s = $0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (index(safe, c) > 0) printf "%s", c
+        else printf "%%%02X", ORD[c]
+      }
+    }
+  '
+}
+
+assert_no_osc() {
+  if grep -q $'\033' "$1"; then
+    fail "$2"
+  fi
+}
+
+assert_osc_link() {
+  local text="$1" path="$2" label="$3" uri needle
+  uri=$(file_uri_of "$path")
+  needle=$(printf '\033]8;;%s\033\\%s\033]8;;\033\\' "$uri" "$text")
+  if ! grep -F -q -- "$needle" "$OUT"; then
+    fail "$label"
+  fi
+}
+
+HYPER="$TMP/space lib/steamapps"
+mkdir -p "$HYPER/compatdata/12345"
+write_name "$HYPER/appmanifest_12345.acf" "Space Game"
+hyper_compat=$(cd "$HYPER/compatdata" && pwd -P)
+hyper_prefix="${hyper_compat}/12345"
+hyper_named="$(dirname "$hyper_compat")/compatdata_named"
+case "$hyper_named" in
+  *" "*) ;;
+  *) fail "hyperlinks: fixture path has no space" ;;
+esac
+
+expect_ok "hyperlinks off when stdout is not a terminal" --dir "$hyper_compat" list
+assert_no_osc "$OUT" "piped list included a hyperlink"
+
+export STEAMCOMPAT_HYPERLINKS=1
+expect_ok "hyperlinks: link" --dir "$hyper_compat" link
+assert_osc_link "$(printf '%-12s' "12345")" "$hyper_prefix" \
+  "hyperlinks: App ID 12345 is not a link to its prefix"
+assert_osc_link "$hyper_named" "$hyper_named" \
+  "hyperlinks: compatdata_named is not a link"
+if ! grep -F -q 'space%20lib' "$OUT"; then
+  fail "hyperlinks: space in the path was not percent-encoded"
+fi
+
+expect_ok "hyperlinks: path stays plain" --dir "$hyper_compat" path 12345
+assert_no_osc "$OUT" "path output included a hyperlink"
+if [ "$(cat "$OUT")" != "$hyper_prefix" ]; then
+  fail "hyperlinks: path output was not the prefix directory"
+fi
+
+expect_ok "hyperlinks: json stays plain" --dir "$hyper_compat" list --json
+assert_no_osc "$OUT" "list --json included a hyperlink"
+if [ "$(json_first "$OUT")" != "[" ]; then
+  fail "hyperlinks: list --json was not a JSON array"
+fi
+unset STEAMCOMPAT_HYPERLINKS
 
 printf 'ok\n'

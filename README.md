@@ -58,6 +58,8 @@ With no `--dir` and no `STEAMCOMPAT_DIR`, every existing compatdata library is u
 
 `list`, `find`, and `orphans` print a path header per library when more than one library is selected. One library keeps a single table: App ID, Proton, last played, and name. `--sizes` adds a size column on that table. `list` sorts each library by last played, recent first. Prefixes with no `LastPlayed` come after every dated row, then by App ID. `size` stays largest-first and keeps its own columns.
 
+When stdout is a terminal, App IDs and directory paths are links. Ctrl+click opens that folder. `path` and `--json` stay plain. Set `STEAMCOMPAT_HYPERLINKS=0` to turn the links off.
+
 `path`, `open`, `saves`, `backup`, and `remove` require one match. The same App ID in two libraries is ambiguous.
 
 `orphans` ignores a prefix when `appmanifest_APPID.acf` exists in any discovered library, not only the library that holds the prefix. It still skips `0` and non-Steam shortcut ids.

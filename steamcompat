@@ -7,7 +7,7 @@ set -u
 set -o pipefail
 unset CDPATH
 
-VERSION="1.1.2"
+VERSION="1.1.3"
 API_URL="https://store.steampowered.com/api/appdetails?appids="
 CACHE_MAX_AGE=604800
 
@@ -16,6 +16,7 @@ OFFLINE=0
 YES=0
 SIZES=0
 JSON=0
+LINKS=0
 CMD=""
 POSITIONAL=()
 API_WARNED=0
@@ -106,6 +107,8 @@ those same paths.
 Environment:
   STEAMCOMPAT_DIR      Default compatdata directory
   XDG_CACHE_HOME       Cache root (default: ~/.cache)
+  STEAMCOMPAT_HYPERLINKS
+                       Folder links: 1 on, 0 off (default: on in a terminal)
 EOF
 }
 
@@ -820,7 +823,7 @@ print_save_report() {
     [ -n "$path" ] || continue
     count=1
     kb=$(dir_kb "$path")
-    printf '%8s  %s\n' "$(human_kb "$kb")" "$path"
+    printf '%8s  %s\n' "$(human_kb "$kb")" "$(osc8 "$path" "$path")"
   done < <(save_paths "$id")
   if [ "$count" -eq 0 ]; then
     printf '%s\n' "No save directories under pfx/drive_c/users/steamuser."
@@ -1138,7 +1141,7 @@ resolve_unique() {
     while [ "$i" -lt "$MATCH_N" ]; do
       activate_library "${MATCH_LIBS[$i]}"
       name=$(resolve_name "${MATCH_IDS[$i]}")
-      printf '  %s  %s\n' "${MATCH_LIBS[$i]}/${MATCH_IDS[$i]}" "$name" >&2
+      printf '  %s  %s\n' "$(osc8 "${MATCH_LIBS[$i]}/${MATCH_IDS[$i]}" "${MATCH_LIBS[$i]}/${MATCH_IDS[$i]}")" "$name" >&2
       i=$((i + 1))
     done
     return 1
@@ -1158,6 +1161,70 @@ is_orphan() {
     return 1
   fi
   return 0
+}
+
+# OSC 8 file links. Konsole opens a file:// directory in the file manager.
+# Off for a pipe, a dumb terminal, and STEAMCOMPAT_HYPERLINKS=0.
+# path and JSON never call osc8. Decided once from the original stdout so a
+# later command substitution still sees the same choice.
+init_hyperlinks() {
+  case "${STEAMCOMPAT_HYPERLINKS:-}" in
+    0|off|false|no) LINKS=0; return 0 ;;
+    1|on|true|yes) LINKS=1; return 0 ;;
+  esac
+  if [ -t 1 ]; then
+    case "${TERM:-}" in
+      ""|dumb) LINKS=0 ;;
+      *) LINKS=1 ;;
+    esac
+  else
+    LINKS=0
+  fi
+}
+
+file_uri() {
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN {
+      safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~/-"
+      for (i = 1; i < 256; i++) ORD[sprintf("%c", i)] = i
+      ORS = ""
+      printf "file://"
+    }
+    {
+      s = $0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (index(safe, c) > 0) printf "%s", c
+        else printf "%%%02X", ORD[c]
+      }
+    }
+  '
+}
+
+osc8() {
+  local text="$1" path="$2" uri
+  if [ "$LINKS" -ne 1 ]; then
+    printf '%s' "$text"
+    return 0
+  fi
+  case "$text" in
+    *$'\033'*|*$'\007'*)
+      printf '%s' "$text"
+      return 0
+      ;;
+  esac
+  if [ -z "$path" ] || [ ! -d "$path" ]; then
+    printf '%s' "$text"
+    return 0
+  fi
+  uri=$(file_uri "$path")
+  printf '\033]8;;%s\033\\%s\033]8;;\033\\' "$uri" "$text"
+}
+
+linked_field() {
+  local width="$1" text="$2" path="$3" padded
+  printf -v padded "%-${width}s" "$text"
+  osc8 "$padded" "$path"
 }
 
 print_table_header() {
@@ -1182,14 +1249,15 @@ print_size_header_wide() {
 }
 
 print_row() {
-  local id="$1" name="$2" kb proton played
+  local id="$1" name="$2" kb proton played idcell
   proton=$(proton_label "$id")
   played=$(last_played_label "$id")
+  idcell=$(linked_field 12 "$id" "${COMPAT_DIR}/${id}")
   if [ "$SIZES" -eq 1 ]; then
     kb=$(prefix_kb "$id")
-    printf '%-12s | %-8s | %-18s | %-11s | %s\n' "$id" "$(human_kb "$kb")" "$proton" "$played" "$name"
+    printf '%s | %-8s | %-18s | %-11s | %s\n' "$idcell" "$(human_kb "$kb")" "$proton" "$played" "$name"
   else
-    printf '%-12s | %-18s | %-11s | %s\n' "$id" "$proton" "$played" "$name"
+    printf '%s | %-18s | %-11s | %s\n' "$idcell" "$proton" "$played" "$name"
   fi
 }
 
@@ -1217,7 +1285,7 @@ open_library_section() {
     if [ "$index" -gt 0 ]; then
       printf '\n'
     fi
-    printf '%s\n' "$COMPAT_DIR"
+    printf '%s\n' "$(osc8 "$COMPAT_DIR" "$COMPAT_DIR")"
   fi
 }
 
@@ -1338,7 +1406,7 @@ cmd_libraries() {
   i=0
   while [ "$i" -lt "$CAND_N" ]; do
     n=$(count_prefixes "${CAND_PATHS[$i]}")
-    printf '%-8s | %s\n' "$n" "${CAND_PATHS[$i]}"
+    printf '%-8s | %s\n' "$n" "$(osc8 "${CAND_PATHS[$i]}" "${CAND_PATHS[$i]}")"
     i=$((i + 1))
   done
 }
@@ -1417,7 +1485,7 @@ cmd_link() {
       place_link "$id" "$name"
     done < <(list_appids)
     prune_current_library
-    printf '\nShortcuts created in: %s\n' "$LINK_DIR"
+    printf '\nShortcuts created in: %s\n' "$(osc8 "$LINK_DIR" "$LINK_DIR")"
     i=$((i + 1))
   done
 }
@@ -1507,11 +1575,14 @@ cmd_size() {
     resolve_unique "${POSITIONAL[0]}" || exit 1
     kb=$(prefix_kb "$RESOLVED_ID")
     if [ "$SELECTED_N" -gt 1 ]; then
-      printf '%-12s | %-8s | %s | %s\n' \
-        "$RESOLVED_ID" "$(human_kb "$kb")" "$(resolve_name "$RESOLVED_ID")" "$RESOLVED_LIB"
+      printf '%s | %-8s | %s | %s\n' \
+        "$(linked_field 12 "$RESOLVED_ID" "${RESOLVED_LIB}/${RESOLVED_ID}")" \
+        "$(human_kb "$kb")" "$(resolve_name "$RESOLVED_ID")" \
+        "$(osc8 "$RESOLVED_LIB" "$RESOLVED_LIB")"
     else
-      printf '%-12s | %-8s | %s\n' \
-        "$RESOLVED_ID" "$(human_kb "$kb")" "$(resolve_name "$RESOLVED_ID")"
+      printf '%s | %-8s | %s\n' \
+        "$(linked_field 12 "$RESOLVED_ID" "${RESOLVED_LIB}/${RESOLVED_ID}")" \
+        "$(human_kb "$kb")" "$(resolve_name "$RESOLVED_ID")"
     fi
     return 0
   fi
@@ -1531,10 +1602,15 @@ cmd_size() {
     if [ "$SELECTED_N" -gt 1 ]; then
       [ -n "${lib:-}" ] || continue
       activate_library "$lib"
-      printf '%-12s | %-8s | %s | %s\n' "$id" "$(human_kb "$kb")" "$(resolve_name "$id")" "$lib"
+      printf '%s | %-8s | %s | %s\n' \
+        "$(linked_field 12 "$id" "${lib}/${id}")" \
+        "$(human_kb "$kb")" "$(resolve_name "$id")" \
+        "$(osc8 "$lib" "$lib")"
     else
       activate_library "${SELECTED_PATHS[0]}"
-      printf '%-12s | %-8s | %s\n' "$id" "$(human_kb "$kb")" "$(resolve_name "$id")"
+      printf '%s | %-8s | %s\n' \
+        "$(linked_field 12 "$id" "${COMPAT_DIR}/${id}")" \
+        "$(human_kb "$kb")" "$(resolve_name "$id")"
     fi
   done
   rm -f -- "$tmp"
@@ -1791,7 +1867,7 @@ cmd_doctor_text() {
     c="${CAND_PATHS[$i]}"
     if [ -d "$c" ]; then
       found_any=1
-      printf '  found (%s prefixes) %s\n' "$(count_prefixes "$c")" "$c"
+      printf '  found (%s prefixes) %s\n' "$(count_prefixes "$c")" "$(osc8 "$c" "$c")"
     else
       printf '  missing %s\n' "$c"
     fi
@@ -1810,14 +1886,14 @@ cmd_doctor_text() {
     status=1
   elif [ "$SELECTED_N" -eq 1 ]; then
     activate_library "${SELECTED_PATHS[0]}"
-    printf 'active compatdata: %s\n' "$COMPAT_DIR"
-    printf 'steamapps: %s\n' "$STEAMAPPS_DIR"
-    printf 'named links: %s\n' "$LINK_DIR"
+    printf 'active compatdata: %s\n' "$(osc8 "$COMPAT_DIR" "$COMPAT_DIR")"
+    printf 'steamapps: %s\n' "$(osc8 "$STEAMAPPS_DIR" "$STEAMAPPS_DIR")"
+    printf 'named links: %s\n' "$(osc8 "$LINK_DIR" "$LINK_DIR")"
   else
     printf 'active compatdata:\n'
     i=0
     while [ "$i" -lt "$SELECTED_N" ]; do
-      printf '  %s\n' "${SELECTED_PATHS[$i]}"
+      printf '  %s\n' "$(osc8 "${SELECTED_PATHS[$i]}" "${SELECTED_PATHS[$i]}")"
       i=$((i + 1))
     done
   fi
@@ -1940,6 +2016,7 @@ json_allowed() {
 }
 
 main() {
+  init_hyperlinks
   parse_args "$@"
   if [ "$JSON" -eq 1 ] && ! json_allowed; then
     case "$CMD" in
