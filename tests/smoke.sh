@@ -515,6 +515,10 @@ fi
 if [ "$HAVE_PYTHON3" -eq 0 ]; then
   printf 'skip: python3 not found; not parsing doctor --json\n' >&2
 else
+  expected_version=$(sed -n 's/^VERSION="\([^"]*\)"$/\1/p' "$ROOT/steamcompat")
+  if [ -z "$expected_version" ]; then
+    fail "assertion 9: VERSION is missing from steamcompat"
+  fi
   set +e
   python3 -c '
 import json, sys
@@ -522,13 +526,14 @@ with open(sys.argv[1], "r") as fh:
     data = json.load(fh)
 if not isinstance(data, dict):
     sys.exit("top-level JSON is not an object")
-if data.get("version") != "1.1.1":
-    sys.exit("version is not \"1.1.1\": %r" % (data.get("version"),))
+expected = sys.argv[2]
+if data.get("version") != expected:
+    sys.exit("version is not %r: %r" % (expected, data.get("version")))
 if data.get("offline") is not True:
     sys.exit("offline is not true: %r" % (data.get("offline"),))
 if not isinstance(data.get("libraries"), list):
     sys.exit("libraries is not an array: %r" % (data.get("libraries"),))
-' "$OUT" >"$TMP/py.out" 2>"$TMP/py.err"
+' "$OUT" "$expected_version" >"$TMP/py.out" 2>"$TMP/py.err"
   py_ec=$?
   set -e
   if [ "$py_ec" -ne 0 ]; then

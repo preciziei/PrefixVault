@@ -7,7 +7,7 @@ set -u
 set -o pipefail
 unset CDPATH
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 API_URL="https://store.steampowered.com/api/appdetails?appids="
 CACHE_MAX_AGE=604800
 
