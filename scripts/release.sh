@@ -12,12 +12,12 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 read_version() {
-  sed -n 's/^VERSION="\([^"]*\)"$/\1/p' steamcompat
+  sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1
 }
 
 current=$(read_version)
 if [ -z "$current" ]; then
-  printf 'VERSION is missing from steamcompat\n' >&2
+  printf 'version is missing from Cargo.toml\n' >&2
   exit 1
 fi
 
@@ -35,33 +35,35 @@ fi
 
 if [ "$version" != "$current" ]; then
   tmp=$(mktemp)
+  updated=0
   while IFS= read -r line || [ -n "$line" ]; do
-    if [ "$line" = "VERSION=\"${current}\"" ]; then
-      printf 'VERSION="%s"\n' "$version"
+    if [ "$updated" -eq 0 ] && [ "$line" = "version = \"${current}\"" ]; then
+      printf 'version = "%s"\n' "$version"
+      updated=1
     else
       printf '%s\n' "$line"
     fi
-  done <steamcompat >"$tmp"
-  mv "$tmp" steamcompat
+  done <Cargo.toml >"$tmp"
+  mv "$tmp" Cargo.toml
   if [ "$(read_version)" != "$version" ]; then
-    printf 'Could not update VERSION in steamcompat\n' >&2
+    printf 'Could not update version in Cargo.toml\n' >&2
     exit 1
   fi
-  printf 'Updated steamcompat to %s.\n' "$version"
+  printf 'Updated Cargo.toml to %s.\n' "$version"
 else
-  printf 'steamcompat is already %s.\n' "$version"
+  printf 'Cargo.toml is already %s.\n' "$version"
 fi
 
 printf '\nCommit and push from GitHub Desktop, then press Enter to tag v%s.\n' "$version"
 read -r _
 
 while true; do
-  if ! git diff --quiet -- steamcompat || ! git diff --cached --quiet -- steamcompat; then
+  if ! git diff --quiet -- Cargo.toml || ! git diff --cached --quiet -- Cargo.toml; then
     printf 'The version edit is still uncommitted. Commit and push it from GitHub Desktop, then press Enter.\n'
     read -r _
     continue
   fi
-  head_version=$(git show HEAD:steamcompat | sed -n 's/^VERSION="\([^"]*\)"$/\1/p')
+  head_version=$(git show HEAD:Cargo.toml | sed -n 's/^version = "\([^"]*\)"/\1/p' | head -n 1)
   if [ "$head_version" != "$version" ]; then
     printf 'The latest commit is still %s. Commit %s from GitHub Desktop, then press Enter.\n' "$head_version" "$version"
     read -r _

@@ -1,0 +1,315 @@
+import { Button, LineEdit, ComboBox, Switch, ListView, ScrollView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct PrefixRow {
+    name: string,
+    appid: string,
+    proton: string,
+    last-played: string,
+    size: string,
+    status: string,
+    path: string,
+    library: string,
+}
+
+component HeaderCell inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    in property <length> col-width;
+    in property <bool> stretch;
+    callback clicked();
+    horizontal-stretch: stretch ? 1 : 0;
+    min-width: col-width;
+    preferred-width: stretch ? 180px : col-width;
+    height: 32px;
+    Text {
+        x: 8px;
+        text: root.text;
+        font-weight: 700;
+        vertical-alignment: center;
+        color: root.active ? #7aa2f7 : #c0c0c8;
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component DataCell inherits Rectangle {
+    in property <string> text;
+    in property <length> col-width;
+    in property <bool> stretch;
+    in property <color> tint: #e8e8ee;
+    horizontal-stretch: stretch ? 1 : 0;
+    min-width: col-width;
+    preferred-width: stretch ? 180px : col-width;
+    height: 34px;
+    Text {
+        x: 8px;
+        width: parent.width - 12px;
+        text: root.text;
+        vertical-alignment: center;
+        overflow: elide;
+        color: root.tint;
+    }
+}
+
+component PrefixLine inherits Rectangle {
+    in property <PrefixRow> item;
+    in property <bool> selected;
+    callback clicked();
+    height: 34px;
+    background: selected ? #7aa2f733 : transparent;
+    HorizontalLayout {
+        spacing: 0;
+        DataCell { text: root.item.name; col-width: 180px; stretch: true; }
+        DataCell { text: root.item.appid; col-width: 110px; stretch: false; }
+        DataCell { text: root.item.proton; col-width: 150px; stretch: false; }
+        DataCell { text: root.item.last-played; col-width: 110px; stretch: false; }
+        DataCell { text: root.item.size; col-width: 72px; stretch: false; }
+        DataCell {
+            text: root.item.status;
+            col-width: 90px;
+            stretch: false;
+            tint: root.item.status == "Orphan" ? #f0a070 : root.item.status == "Installed" ? #8fce9a : root.item.status == "Shortcut" ? #8eb4f0 : #b0b0b8;
+        }
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "steamcompat";
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 760px;
+    min-height: 480px;
+
+    in-out property <[PrefixRow]> rows;
+    in-out property <int> current-row: -1;
+    in-out property <[string]> library-names;
+    in-out property <int> library-index: 0;
+    in-out property <bool> offline;
+    in-out property <string> status-text: "Loading…";
+    in-out property <int> sort-column: 3;
+    in-out property <bool> actions-enabled: current-row >= 0;
+
+    callback refresh();
+    callback link-named();
+    callback do-prune();
+    callback do-doctor();
+    callback open-prefix();
+    callback open-saves();
+    callback do-backup();
+    callback do-delete();
+    callback sort-clicked(int);
+    callback filter-edited(string);
+    callback library-selected(int);
+    callback offline-toggled(bool);
+    callback row-clicked(int);
+
+    VerticalBox {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalBox {
+            spacing: 8px;
+            alignment: start;
+            Text {
+                text: "steamcompat";
+                font-size: 18px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            LineEdit {
+                placeholder-text: "Filter by name or App ID";
+                horizontal-stretch: 1;
+                edited(text) => { root.filter-edited(text); }
+            }
+            ComboBox {
+                model: root.library-names;
+                current-index: root.library-index;
+                selected => { root.library-selected(self.current-index); }
+            }
+            Switch {
+                text: "Offline";
+                checked: root.offline;
+                toggled => { root.offline-toggled(self.checked); }
+            }
+        }
+
+        HorizontalBox {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Refresh"; clicked => { root.refresh(); } }
+            Button { text: "Link Named Folder"; clicked => { root.link-named(); } }
+            Button { text: "Prune"; clicked => { root.do-prune(); } }
+            Button { text: "Doctor"; clicked => { root.do-doctor(); } }
+        }
+
+        Rectangle {
+            background: #ffffff10;
+            height: 32px;
+            HorizontalLayout {
+                spacing: 0;
+                HeaderCell { text: "Game Name"; col-width: 180px; stretch: true; active: root.sort-column == 0; clicked => { root.sort-clicked(0); } }
+                HeaderCell { text: "App ID"; col-width: 110px; stretch: false; active: root.sort-column == 1; clicked => { root.sort-clicked(1); } }
+                HeaderCell { text: "Proton"; col-width: 150px; stretch: false; active: root.sort-column == 2; clicked => { root.sort-clicked(2); } }
+                HeaderCell { text: "Last Played"; col-width: 110px; stretch: false; active: root.sort-column == 3; clicked => { root.sort-clicked(3); } }
+                HeaderCell { text: "Size"; col-width: 72px; stretch: false; active: root.sort-column == 4; clicked => { root.sort-clicked(4); } }
+                HeaderCell { text: "Status"; col-width: 90px; stretch: false; active: root.sort-column == 5; clicked => { root.sort-clicked(5); } }
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for entry[idx] in root.rows: PrefixLine {
+                item: entry;
+                selected: root.current-row == idx;
+                clicked => { root.row-clicked(idx); }
+            }
+        }
+
+        HorizontalBox {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Open Prefix Folder"; enabled: root.actions-enabled; clicked => { root.open-prefix(); } }
+            Button { text: "Open Saves"; enabled: root.actions-enabled; clicked => { root.open-saves(); } }
+            Button { text: "Backup (.tar.gz)"; enabled: root.actions-enabled; clicked => { root.do-backup(); } }
+            Button { text: "Delete Prefix"; enabled: root.actions-enabled; clicked => { root.do-delete(); } }
+        }
+
+        Text {
+            text: root.status-text;
+            overflow: elide;
+            color: #b8b8c0;
+        }
+    }
+}
+
+export component TextDialog inherits Window {
+    in-out property <string> heading: "steamcompat";
+    in-out property <string> body;
+    callback closed();
+    title: root.heading;
+    preferred-width: 640px;
+    preferred-height: 480px;
+    VerticalBox {
+        padding: 12px;
+        spacing: 8px;
+        ScrollView {
+            vertical-stretch: 1;
+            Text {
+                text: root.body;
+                wrap: word-wrap;
+                width: parent.width;
+            }
+        }
+        Button {
+            text: "Close";
+            clicked => { root.closed(); }
+        }
+    }
+}
+
+export component DeleteDialog inherits Window {
+    in-out property <string> appid;
+    in-out property <string> game;
+    in-out property <string> saves;
+    in-out property <string> typed;
+    in-out property <string> error;
+    callback confirm();
+    callback cancel();
+    title: "Delete prefix";
+    preferred-width: 560px;
+    preferred-height: 360px;
+    VerticalBox {
+        padding: 12px;
+        spacing: 8px;
+        Text {
+            text: "Delete prefix " + root.appid + " (" + root.game + ")? This cannot be undone.";
+            wrap: word-wrap;
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            min-height: 80px;
+            Text {
+                text: root.saves;
+                wrap: word-wrap;
+                width: parent.width;
+            }
+        }
+        Text { text: "Type the App ID to confirm."; }
+        LineEdit {
+            text <=> root.typed;
+            placeholder-text: root.appid;
+        }
+        Text { text: root.error; color: #e07070; }
+        HorizontalBox {
+            alignment: end;
+            spacing: 8px;
+            Button { text: "Cancel"; clicked => { root.cancel(); } }
+            Button {
+                text: "Delete";
+                enabled: root.typed == root.appid && root.appid != "";
+                clicked => { root.confirm(); }
+            }
+        }
+    }
+}
+
+export component SavesDialog inherits Window {
+    in-out property <[string]> paths;
+    in-out property <string> empty-text: "No save directories under pfx/drive_c/users/steamuser.";
+    callback open(string);
+    callback closed();
+    title: "Save folders";
+    preferred-width: 720px;
+    preferred-height: 320px;
+    VerticalBox {
+        padding: 12px;
+        spacing: 8px;
+        if root.paths.length == 0: Text {
+            text: root.empty-text;
+            wrap: word-wrap;
+        }
+        if root.paths.length > 0: ListView {
+            vertical-stretch: 1;
+            for path in root.paths: HorizontalBox {
+                spacing: 8px;
+                Text {
+                    text: path;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Button { text: "Open"; clicked => { root.open(path); } }
+            }
+        }
+        Button { text: "Close"; clicked => { root.closed(); } }
+    }
+}
+
+export component BackupDialog inherits Window {
+    in-out property <string> path;
+    in-out property <string> error;
+    callback browse();
+    callback confirm();
+    callback cancel();
+    title: "Backup prefix";
+    preferred-width: 640px;
+    preferred-height: 200px;
+    VerticalBox {
+        padding: 12px;
+        spacing: 8px;
+        Text { text: "Archive path"; }
+        LineEdit { text <=> root.path; }
+        Text { text: root.error; color: #e07070; wrap: word-wrap; }
+        HorizontalBox {
+            alignment: end;
+            spacing: 8px;
+            Button { text: "Browse…"; clicked => { root.browse(); } }
+            Button { text: "Cancel"; clicked => { root.cancel(); } }
+            Button { text: "Save"; enabled: root.path != ""; clicked => { root.confirm(); } }
+        }
+    }
+}

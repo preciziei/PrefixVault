@@ -6,12 +6,23 @@ Running `steamcompat` only lists prefixes. `steamcompat link` is the step that c
 
 ## Install
 
+Build the binary with Rust:
+
 ```sh
-brew tap preciziei/tools
-brew install steamcompat
+cargo build --release
+cargo install --path .
 ```
 
-`jq` is required for Steam Store API lookups. Manifest and cache lookups work without it.
+The desktop window is `steamcompat gui`. Linux builds need `pkg-config`, `libxkbcommon`, Wayland, and fontconfig development files.
+
+```sh
+# Fedora
+sudo dnf install pkgconf-pkg-config libxkbcommon-devel wayland-devel fontconfig-devel
+# Debian or Ubuntu
+sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev
+```
+
+`brew tap preciziei/tools && brew install steamcompat` still tracks release tags. The tap formula has to build this Cargo project; name lookups, VDF parsing, and `.tar.gz` archives no longer need `jq`, `curl`, or `tar`.
 
 ## Usage
 
@@ -33,6 +44,7 @@ steamcompat remove 424242        # delete one prefix (asks first)
 steamcompat doctor               # paths, tools, and prefix counts
 steamcompat doctor --json        # same checks as JSON
 steamcompat cache clear          # drop cached API names
+steamcompat gui                 # desktop window
 ```
 
 Put this in your shell config if you want a `cd` helper. It is not part of the script:
@@ -64,7 +76,7 @@ When stdout is a terminal, App IDs and directory paths are links. Ctrl+click ope
 
 `orphans` ignores a prefix when `appmanifest_APPID.acf` exists in any discovered library, not only the library that holds the prefix. It still skips `0` and non-Steam shortcut ids.
 
-`--json` works on `list` and `doctor` only. `list` is an array of objects with `appid`, `name`, `path`, `library`, `proton`, and `last_played`. `proton` is the `version` file text, or `""` when that file is missing. `last_played` is a unix time, or `null`. `--sizes` adds integer `kb`. The array follows the same recent-first order as the table. `doctor` is one object with the version, tool checks, libraries, prefix counts, symlink counts, cache, and offline. A failing `doctor` still prints JSON and exits non-zero.
+`--json` works on `list` and `doctor` only. `list` is an array of objects with `appid`, `name`, `path`, `library`, `proton`, and `last_played`. `proton` is the `version` file text, or `""` when that file is missing. `last_played` is a unix time, or `null`. `--sizes` adds integer `kb`. The array follows the same recent-first order as the table. `doctor` is one object with the version, tool checks, libraries, prefix counts, symlink counts, cache, and offline. `jq`, `curl`, and `tar` stay in that object and are reported as built-in. A failing `doctor` still prints JSON and exits non-zero.
 
 ## Proton and last played
 
@@ -118,6 +130,14 @@ Each cache row is `appid`, a unix timestamp, and the name, separated by tabs. A 
 `prune` deletes managed symlinks in `compatdata_named` that do not point at a live prefix under the current sanitized name or `Name (APPID)`. It leaves regular files and other symlinks alone.
 
 `remove` deletes one prefix, and only when the path is exactly that numeric directory (not a symlink, not the compatdata root). It prints the save directories from `saves`, then asks you to type the App ID. `--yes` still prints those paths and does not ask. A non-interactive run without `--yes` prints them and aborts. `backup` writes a `tar.gz`, prints the same save paths on stderr, and does not delete the prefix.
+
+## Desktop
+
+`steamcompat gui` opens the window. With no command, the tool still lists prefixes.
+
+The toolbar filters by name or App ID, picks one library or all of them, and can stay offline. Refresh, Link Named Folder, Prune, and Doctor use the same library rules as the CLI. The table shows the game, App ID, Proton version, last played, size, and whether the prefix is installed, an orphan, the shared prefix, or a non-Steam shortcut. Sizes are filled in after the window opens.
+
+Selecting a row enables Open Prefix Folder, Open Saves, Backup, and Delete. Delete lists the save folders and asks for the App ID. It refuses a symlink and any path that is not exactly that numeric prefix directory.
 
 ## License
 
