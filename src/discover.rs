@@ -62,9 +62,7 @@ fn add_candidate(out: &mut Vec<PathBuf>, raw: &Path) {
 pub fn library_rows() -> Result<Vec<LibraryRow>, Error> {
     let candidates = discover_candidates();
     if !candidates.iter().any(|path| path.is_dir()) {
-        return Err(Error::new(
-            "could not find a Steam compatdata directory. Pass --dir or set STEAMCOMPAT_DIR.",
-        ));
+        return Err(Error::new(crate::util::missing_compat_message()));
     }
     Ok(candidates
         .into_iter()
@@ -86,7 +84,7 @@ pub(crate) fn select_one(chosen: &Path) -> Result<PathBuf, ()> {
     Ok(resolved)
 }
 
-/// `--dir` wins over `STEAMCOMPAT_DIR`. Without either, every existing candidate is used.
+/// `--dir` wins over `PREFIXVAULT_DIR` (and `STEAMCOMPAT_DIR`). Without either, every existing candidate is used.
 pub(crate) fn select_libraries(
     candidates: &[PathBuf],
     dir_flag: Option<&Path>,
@@ -113,9 +111,7 @@ pub(crate) fn select_libraries(
         .cloned()
         .collect();
     if existing.is_empty() {
-        return Err(Error::new(
-            "could not find a Steam compatdata directory. Pass --dir or set STEAMCOMPAT_DIR.",
-        ));
+        return Err(Error::new(crate::util::missing_compat_message()));
     }
     Ok(existing)
 }

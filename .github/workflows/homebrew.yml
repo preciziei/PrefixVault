@@ -29,13 +29,14 @@ jobs:
           URL: ${{ steps.sha.outputs.url }}
           SHA: ${{ steps.sha.outputs.sha }}
         run: |
-          formula=homebrew-tools/Formula/steamcompat.rb
-          cp packaging/homebrew/steamcompat.rb "$formula"
+          formula=homebrew-tools/Formula/prefixvault.rb
+          cp packaging/homebrew/prefixvault.rb "$formula"
           sed -i -E "s#^  url \".*\"#  url \"$URL\"#" "$formula"
           sed -i -E "s#^  sha256 \".*\"#  sha256 \"$SHA\"#" "$formula"
-          git -C homebrew-tools add Formula/steamcompat.rb
+          git -C homebrew-tools rm -f --ignore-unmatch Formula/steamcompat.rb
+          git -C homebrew-tools add Formula/prefixvault.rb
           git -C homebrew-tools diff --cached --quiet && exit 0
           git -C homebrew-tools -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -m "steamcompat ${GITHUB_REF_NAME#v}"
+            commit -m "prefixvault ${GITHUB_REF_NAME#v}"
           git -C homebrew-tools push

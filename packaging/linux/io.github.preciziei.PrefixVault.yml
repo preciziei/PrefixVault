@@ -1,0 +1,37 @@
+id: io.github.preciziei.PrefixVault
+runtime: org.kde.Platform
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: prefixvault-gui
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --share=network
+  - --filesystem=host
+  # host excludes /var, including another app's ~/.var/app and atomic extra-drive mounts.
+  - --filesystem=~/.var/app/com.valvesoftware.Steam:rw
+  - --filesystem=/var/mnt:rw
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: prefixvault
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/prefixvault/cargo
+    build-commands:
+      - rustc --version
+      - cargo --locked --offline build --release
+      - install -Dm755 target/release/prefixvault -t /app/bin
+      - printf '%s\n' '#!/bin/sh' 'set -eu' 'exec prefixvault gui' > /app/bin/prefixvault-gui
+      - chmod 755 /app/bin/prefixvault-gui
+      - install -Dm644 packaging/linux/io.github.preciziei.PrefixVault.desktop -t /app/share/applications
+      - install -Dm644 packaging/linux/io.github.preciziei.PrefixVault.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 packaging/linux/io.github.preciziei.PrefixVault.metainfo.xml -t /app/share/metainfo
+    sources:
+      - type: dir
+        path: ../..

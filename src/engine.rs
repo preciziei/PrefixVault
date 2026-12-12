@@ -15,7 +15,8 @@ use crate::remove::{assert_deletable, delete_tree};
 use crate::saves::{save_hits, SaveHit};
 use crate::size::dir_kb;
 use crate::util::{
-    dir_is_writable, env_compat_dir, link_dir_of, read_text, steamapps_of, usable_compat,
+    dir_is_writable, env_compat_setting, link_dir_of, missing_compat_message, read_text,
+    steamapps_of, usable_compat,
 };
 use crate::vdf::{manifest_name, note_last_played, parse_last_played, parse_shortcuts};
 
@@ -80,10 +81,11 @@ impl Engine {
     pub fn open(opts: EngineOptions) -> Result<Self, Error> {
         let engine = Self::load(opts);
         if engine.selected.is_empty() {
-            return Err(Error::new(engine.load_error.unwrap_or_else(|| {
-                "could not find a Steam compatdata directory. Pass --dir or set STEAMCOMPAT_DIR."
-                    .to_string()
-            })));
+            return Err(Error::new(
+                engine
+                    .load_error
+                    .unwrap_or_else(|| missing_compat_message().to_string()),
+            ));
         }
         Ok(engine)
     }
@@ -580,13 +582,18 @@ pub fn doctor_report(opts: &EngineOptions) -> Result<DoctorReport, Error> {
         })
         .collect();
     let ok = !selected.is_empty() && cache_writable;
+    let (env_var, env_dir) = match env_compat_setting() {
+        Some((name, path)) => (Some(name.to_string()), Some(path)),
+        None => (None, None),
+    };
     Ok(DoctorReport {
         ok,
         version: env!("CARGO_PKG_VERSION").to_string(),
         candidates,
         selected,
         dir_flag: opts.dir_flag.clone(),
-        env_dir: env_compat_dir(),
+        env_dir,
+        env_var,
         stats,
         cache_path,
         cache_writable,

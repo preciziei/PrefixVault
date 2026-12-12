@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -47,15 +47,36 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 pub(crate) fn cache_file() -> Result<PathBuf, Error> {
+    let path = names_cache_path("prefixvault")?;
+    let legacy = names_cache_path("steamcompat")?;
+    migrate_names_cache(&path, &legacy);
+    Ok(path)
+}
+
+fn names_cache_path(app: &str) -> Result<PathBuf, Error> {
+    let rel = format!("{app}/names.tsv");
     if let Some(root) = crate::util::nonempty_var("XDG_CACHE_HOME") {
-        return Ok(PathBuf::from(root).join("steamcompat/names.tsv"));
+        return Ok(PathBuf::from(root).join(rel));
     }
     if let Some(home) = crate::util::home_dir() {
-        return Ok(home.join(".cache/steamcompat/names.tsv"));
+        return Ok(home.join(".cache").join(rel));
     }
     Err(Error::new(
         "cannot locate a cache directory; set HOME or XDG_CACHE_HOME",
     ))
+}
+
+/// Copy the steamcompat name cache the first time PrefixVault looks for its own.
+pub(crate) fn migrate_names_cache(path: &Path, legacy: &Path) {
+    if path.is_file() || !legacy.is_file() {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    let _ = fs::copy(legacy, path);
 }
 
 pub(crate) fn lookup_in_text(text: &str, id: &str, now: u64) -> Option<CacheHit> {
@@ -161,10 +182,9 @@ pub(crate) fn fetch_and_cache(ids: &[String]) -> Vec<String> {
     if ids.is_empty() {
         return warnings;
     }
-    let prefix = match std::env::var("STEAMCOMPAT_API_URL") {
-        Ok(value) if !value.is_empty() => value,
-        _ => STORE_URL.to_string(),
-    };
+    let prefix = crate::util::nonempty_var("PREFIXVAULT_API_URL")
+        .or_else(|| crate::util::nonempty_var("STEAMCOMPAT_API_URL"))
+        .unwrap_or_else(|| STORE_URL.to_string());
     let url = format!("{prefix}{}", ids.join(","));
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(15))
@@ -173,7 +193,7 @@ pub(crate) fn fetch_and_cache(ids: &[String]) -> Vec<String> {
         .get(&url)
         .set(
             "User-Agent",
-            &format!("steamcompat/{}", env!("CARGO_PKG_VERSION")),
+            &format!("prefixvault/{}", env!("CARGO_PKG_VERSION")),
         )
         .call();
     let response = match response {
@@ -254,6 +274,31 @@ mod tests {
         let stale = lookup_in_text(&format!("424242\t{old}\tStale Name\n"), "424242", now).unwrap();
         assert_eq!(stale.name, "Stale Name");
         assert!(!stale.fresh);
+    }
+
+    #[test]
+    fn legacy_cache_is_copied_once() {
+        let root = std::env::temp_dir().join(format!(
+            "prefixvault-cache-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let new_path = root.join("prefixvault/names.tsv");
+        let old_path = root.join("steamcompat/names.tsv");
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, "424242\t1700000000\tCopied Name\n").unwrap();
+        migrate_names_cache(&new_path, &old_path);
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            "424242\t1700000000\tCopied Name\n"
+        );
+        fs::write(&old_path, "424242\t1700000000\tChanged\n").unwrap();
+        migrate_names_cache(&new_path, &old_path);
+        assert_eq!(
+            fs::read_to_string(&new_path).unwrap(),
+            "424242\t1700000000\tCopied Name\n"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

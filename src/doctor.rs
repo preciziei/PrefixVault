@@ -28,6 +28,7 @@ pub struct DoctorReport {
     pub selected: Vec<PathBuf>,
     pub dir_flag: Option<PathBuf>,
     pub env_dir: Option<PathBuf>,
+    pub env_var: Option<String>,
     pub stats: PrefixStats,
     pub cache_path: PathBuf,
     pub cache_writable: bool,

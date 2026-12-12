@@ -17,31 +17,31 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev flatpak flatpak-builder
+          sudo apt-get install -y pkg-config g++ qt6-base-dev flatpak flatpak-builder
       - name: Build the release binary
         run: cargo build --release --locked
       - name: Pack the Linux tarball
         run: |
           version="${GITHUB_REF_NAME#v}"
           stage=$(mktemp -d)
-          install -Dm755 target/release/steamcompat "$stage/steamcompat"
+          install -Dm755 target/release/prefixvault "$stage/prefixvault"
           install -Dm755 packaging/linux/install.sh "$stage/install.sh"
-          install -Dm644 packaging/linux/io.github.preciziei.Steamcompat.desktop \
-            "$stage/io.github.preciziei.Steamcompat.desktop"
-          install -Dm644 packaging/linux/io.github.preciziei.Steamcompat.svg \
-            "$stage/io.github.preciziei.Steamcompat.svg"
-          tar -C "$stage" -czf "steamcompat-${version}-x86_64-linux.tar.gz" \
-            steamcompat \
+          install -Dm644 packaging/linux/io.github.preciziei.PrefixVault.desktop \
+            "$stage/io.github.preciziei.PrefixVault.desktop"
+          install -Dm644 packaging/linux/io.github.preciziei.PrefixVault.svg \
+            "$stage/io.github.preciziei.PrefixVault.svg"
+          tar -C "$stage" -czf "prefixvault-${version}-x86_64-linux.tar.gz" \
+            prefixvault \
             install.sh \
-            io.github.preciziei.Steamcompat.desktop \
-            io.github.preciziei.Steamcompat.svg
+            io.github.preciziei.PrefixVault.desktop \
+            io.github.preciziei.PrefixVault.svg
       - name: Install the Flatpak SDK
         run: |
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           sudo flatpak install -y flathub \
-            org.freedesktop.Platform//26.08 \
-            org.freedesktop.Sdk//26.08 \
-            org.freedesktop.Sdk.Extension.rust-stable//26.08
+            org.kde.Platform//6.11 \
+            org.kde.Sdk//6.11 \
+            org.freedesktop.Sdk.Extension.rust-stable//25.08
       - name: Vendor crates for the offline Flatpak build
         run: |
           rm -rf target
@@ -58,30 +58,30 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           flatpak-builder --disable-rofiles-fuse --force-clean --repo=repo \
-            build-dir packaging/linux/io.github.preciziei.Steamcompat.yml
-          flatpak build-bundle repo "steamcompat-${version}-x86_64.flatpak" \
-            io.github.preciziei.Steamcompat
+            build-dir packaging/linux/io.github.preciziei.PrefixVault.yml
+          flatpak build-bundle repo "prefixvault-${version}-x86_64.flatpak" \
+            io.github.preciziei.PrefixVault
       - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           {
-            printf 'steamcompat %s is the Linux desktop app for Steam Proton prefixes. Command-line commands are unchanged.\n\n' "$version"
+            printf 'PrefixVault %s is the Linux desktop app for Steam Proton prefixes. The command is prefixvault.\n\n' "$version"
             printf '## Flatpak\n\n'
             printf 'For Aurora and other immutable desktops:\n\n'
             printf '```sh\n'
-            printf 'flatpak install --user steamcompat-%s-x86_64.flatpak\n' "$version"
+            printf 'flatpak install --user prefixvault-%s-x86_64.flatpak\n' "$version"
             printf '```\n\n'
-            printf 'Open steamcompat from the app grid. The command line inside the sandbox:\n\n'
+            printf 'Open PrefixVault from the app grid. The command line inside the sandbox:\n\n'
             printf '```sh\n'
-            printf 'flatpak run --command=steamcompat io.github.preciziei.Steamcompat -- list\n'
+            printf 'flatpak run --command=prefixvault io.github.preciziei.PrefixVault -- list\n'
             printf '```\n\n'
             printf '## Linux tarball\n\n'
-            printf 'Unpack `steamcompat-%s-x86_64-linux.tar.gz` and run `./install.sh`. It installs the binary, desktop file, and icon under `~/.local`. `~/.local/bin` must be on `PATH`.\n' "$version"
+            printf 'Unpack `prefixvault-%s-x86_64-linux.tar.gz` and run `./install.sh`. It installs the binary, desktop file, and icon under `~/.local`. `~/.local/bin` must be on `PATH`. The host needs Qt 6 Widgets.\n' "$version"
           } > release-notes.md
           gh release create "$GITHUB_REF_NAME" \
-            "steamcompat-${version}-x86_64-linux.tar.gz" \
-            "steamcompat-${version}-x86_64.flatpak" \
-            --title "steamcompat ${version}" \
+            "prefixvault-${version}-x86_64-linux.tar.gz" \
+            "prefixvault-${version}-x86_64.flatpak" \
+            --title "PrefixVault ${version}" \
             --notes-file release-notes.md

@@ -23,13 +23,23 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     }
 }
 
+pub fn missing_compat_message() -> &'static str {
+    "could not find a Steam compatdata directory. Pass --dir or set PREFIXVAULT_DIR."
+}
+
 pub(crate) fn env_compat_dir() -> Option<PathBuf> {
-    let value = std::env::var_os("STEAMCOMPAT_DIR")?;
-    if value.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(value))
+    env_compat_setting().map(|(_, path)| path)
+}
+
+pub(crate) fn env_compat_setting() -> Option<(&'static str, PathBuf)> {
+    for key in ["PREFIXVAULT_DIR", "STEAMCOMPAT_DIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            if !value.is_empty() {
+                return Some((key, PathBuf::from(value)));
+            }
+        }
     }
+    None
 }
 
 /// Strip trailing slashes (except `/`) and collapse repeated slashes.

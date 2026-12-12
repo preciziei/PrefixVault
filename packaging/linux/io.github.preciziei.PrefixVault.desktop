@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=PrefixVault
+Comment=Manage Steam Proton prefixes
+Exec=prefixvault gui
+Icon=io.github.preciziei.PrefixVault
+Terminal=false
+Type=Application
+Categories=Game;Utility;
+StartupWMClass=io.github.preciziei.PrefixVault

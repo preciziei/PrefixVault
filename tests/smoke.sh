@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Smoke test for steamcompat. Compatible with bash 3.2 (macOS /bin/bash).
+# Smoke test for prefixvault. Compatible with bash 3.2 (macOS /bin/bash).
 # No associative arrays, mapfile, or ${var,,}.
 
 set -eu
 set -o pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-if [ -z "${STEAMCOMPAT_BIN:-}" ]; then
-  if [ -x "$ROOT/target/debug/steamcompat" ]; then
-    STEAMCOMPAT_BIN="$ROOT/target/debug/steamcompat"
+if [ -z "${PREFIXVAULT_BIN:-}" ]; then
+  if [ -x "$ROOT/target/debug/prefixvault" ]; then
+    PREFIXVAULT_BIN="$ROOT/target/debug/prefixvault"
   else
-    printf 'STEAMCOMPAT_BIN is not set\n' >&2
+    printf 'PREFIXVAULT_BIN is not set\n' >&2
     exit 1
   fi
 fi
@@ -40,7 +40,7 @@ if command -v python3 >/dev/null 2>&1; then
   HAVE_PYTHON3=1
 fi
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/steamcompat-smoke.XXXXXX") || fail "mktemp failed"
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/prefixvault-smoke.XXXXXX") || fail "mktemp failed"
 TMP=$(cd "$TMP" && pwd -P)
 API_PID=""
 cleanup() {
@@ -55,8 +55,11 @@ trap cleanup EXIT
 HOME="$TMP/home"
 XDG_CACHE_HOME="$TMP/xdg-cache"
 export HOME XDG_CACHE_HOME
+unset PREFIXVAULT_DIR || true
 unset STEAMCOMPAT_DIR || true
+unset PREFIXVAULT_HYPERLINKS || true
 unset STEAMCOMPAT_HYPERLINKS || true
+unset PREFIXVAULT_API_URL || true
 unset STEAMCOMPAT_API_URL || true
 unset CDPATH || true
 mkdir -p "$HOME" "$XDG_CACHE_HOME"
@@ -71,25 +74,25 @@ write_name() {
 }
 
 invoke() {
-  LAST_CMD="$(printf '%q' "$STEAMCOMPAT_BIN") --offline"
+  LAST_CMD="$(printf '%q' "$PREFIXVAULT_BIN") --offline"
   local arg
   for arg in "$@"; do
     LAST_CMD="$LAST_CMD $(printf '%q' "$arg")"
   done
   set +e
-  "$STEAMCOMPAT_BIN" --offline "$@" >"$OUT" 2>"$ERR"
+  "$PREFIXVAULT_BIN" --offline "$@" >"$OUT" 2>"$ERR"
   EC=$?
   set -e
 }
 
 invoke_online() {
-  LAST_CMD="$(printf '%q' "$STEAMCOMPAT_BIN")"
+  LAST_CMD="$(printf '%q' "$PREFIXVAULT_BIN")"
   local arg
   for arg in "$@"; do
     LAST_CMD="$LAST_CMD $(printf '%q' "$arg")"
   done
   set +e
-  "$STEAMCOMPAT_BIN" "$@" >"$OUT" 2>"$ERR"
+  "$PREFIXVAULT_BIN" "$@" >"$OUT" 2>"$ERR"
   EC=$?
   set -e
 }
@@ -586,14 +589,14 @@ expect_ok "saves" saves 12345
 if ! grep -F -q 'drive_c/users/steamuser/Documents' "$OUT"; then
   fail "saves did not print Documents"
 fi
-if ! grep -F -q 'drive_c/users/steamuser/AppData' "$OUT"; then
-  fail "saves did not print AppData"
+if grep -F -q 'drive_c/users/steamuser/AppData' "$OUT"; then
+  fail "saves printed empty AppData"
 fi
 if grep -F -q 'Saved Games' "$OUT"; then
   fail "saves printed a missing Saved Games directory"
 fi
 expect_ok "saves with no save directories" --dir "$SINGLE/compatdata" saves 12345
-if ! grep -F -q 'No save directories under pfx/drive_c/users/steamuser.' "$OUT"; then
+if ! grep -F -q 'No game save folders were found.' "$OUT"; then
   fail "saves did not report a prefix with no save directories"
 fi
 expect_fail "saves with no match" saves 'no-such-game-xyz'
@@ -703,9 +706,9 @@ fi
 NOYES="$TMP/remove-noyes/steamapps"
 mkdir -p "$NOYES/compatdata/321/pfx"
 printf 'still-here\n' >"$NOYES/compatdata/321/pfx/file.txt"
-LAST_CMD="$(printf '%q' "$STEAMCOMPAT_BIN") --offline --dir $(printf '%q' "$NOYES/compatdata") remove 321 </dev/null"
+LAST_CMD="$(printf '%q' "$PREFIXVAULT_BIN") --offline --dir $(printf '%q' "$NOYES/compatdata") remove 321 </dev/null"
 set +e
-"$STEAMCOMPAT_BIN" --offline --dir "$NOYES/compatdata" remove 321 </dev/null >"$OUT" 2>"$ERR"
+"$PREFIXVAULT_BIN" --offline --dir "$NOYES/compatdata" remove 321 </dev/null >"$OUT" 2>"$ERR"
 EC=$?
 set -e
 if [ "$EC" -eq 0 ]; then
@@ -714,7 +717,7 @@ fi
 if [ ! -d "$NOYES/compatdata/321" ]; then
   fail "assertion 6: remove without --yes deleted the prefix"
 fi
-if ! grep -F -q 'No save directories under pfx/drive_c/users/steamuser.' "$ERR"; then
+if ! grep -F -q 'No game save folders were found.' "$ERR"; then
   fail "assertion 6: remove without --yes did not mention save directories"
 fi
 
@@ -784,7 +787,7 @@ EOF
 chmod +x "$BIN/curl"
 : >"$CURL_LOG"
 STALE="$TMP/stale-lib/steamapps"
-mkdir -p "$STALE/compatdata/424242" "$XDG_CACHE_HOME/steamcompat"
+mkdir -p "$STALE/compatdata/424242" "$XDG_CACHE_HOME/prefixvault"
 
 if [ "$HAVE_PYTHON3" -eq 0 ]; then
   printf 'skip: python3 not found; not testing the Store batch or cache refresh\n' >&2
@@ -828,14 +831,14 @@ PY
     fail "api stub did not start"
   fi
   PORT=$(tr -d '[:space:]' <"$TMP/api.port")
-  export STEAMCOMPAT_API_URL="http://127.0.0.1:${PORT}/api/appdetails?appids="
+  export PREFIXVAULT_API_URL="http://127.0.0.1:${PORT}/api/appdetails?appids="
   API="$TMP/api-lib/steamapps"
   mkdir -p "$API/compatdata/100" "$API/compatdata/200" "$API/compatdata/300"
   cat >"$CURL_BODY" <<'EOF'
 {"100":{"success":true,"data":{"name":"Alpha"}},"200":{"success":true,"data":{"name":"Beta"}},"300":{"success":false}}
 EOF
   : >"$CURL_LOG"
-  rm -f "$XDG_CACHE_HOME/steamcompat/names.tsv"
+  rm -f "$XDG_CACHE_HOME/prefixvault/names.tsv"
   PATH="$BIN:$PATH" invoke_online --dir "$API/compatdata" list
   if [ "$EC" -ne 0 ]; then
     fail "batch list (exit $EC)"
@@ -854,7 +857,7 @@ EOF
   now=$(date +%s)
   old=$((now - 604800 - 30))
   fresh=$((now - 3600))
-  printf '424242\t%s\tStale Name\n' "$old" >"$XDG_CACHE_HOME/steamcompat/names.tsv"
+  printf '424242\t%s\tStale Name\n' "$old" >"$XDG_CACHE_HOME/prefixvault/names.tsv"
   cat >"$CURL_BODY" <<'EOF'
 {"424242":{"success":true,"data":{"name":"Refreshed Name"}}}
 EOF
@@ -871,7 +874,7 @@ EOF
   if grep -F -q 'Stale Name' "$OUT"; then
     fail "stale cache refresh still printed Stale Name"
   fi
-  cached_ts=$(awk -F '\t' '$1 == "424242" { print $2; exit }' "$XDG_CACHE_HOME/steamcompat/names.tsv")
+  cached_ts=$(awk -F '\t' '$1 == "424242" { print $2; exit }' "$XDG_CACHE_HOME/prefixvault/names.tsv")
   case "${cached_ts:-}" in
     ''|*[!0-9]*) fail "refreshed cache row has no timestamp" ;;
   esac
@@ -879,7 +882,7 @@ EOF
     fail "refreshed cache timestamp is not recent"
   fi
 
-  printf '424242\t%s\tKept Name\n' "$fresh" >"$XDG_CACHE_HOME/steamcompat/names.tsv"
+  printf '424242\t%s\tKept Name\n' "$fresh" >"$XDG_CACHE_HOME/prefixvault/names.tsv"
   : >"$CURL_LOG"
   PATH="$BIN:$PATH" invoke_online --dir "$STALE/compatdata" list
   if [ "$EC" -ne 0 ]; then
@@ -891,7 +894,7 @@ EOF
   assert_row "424242" "Kept Name" "fresh cache name was not used"
 fi
 
-printf '424242\t%s\tOffline Name\n' "$(($(date +%s) - 604800 - 30))" >"$XDG_CACHE_HOME/steamcompat/names.tsv"
+printf '424242\t%s\tOffline Name\n' "$(($(date +%s) - 604800 - 30))" >"$XDG_CACHE_HOME/prefixvault/names.tsv"
 : >"$CURL_LOG"
 PATH="$BIN:$PATH" invoke --dir "$STALE/compatdata" list
 if ! grep -F -q 'Offline Name' "$OUT"; then
@@ -900,7 +903,7 @@ fi
 if [ -s "$CURL_LOG" ]; then
   fail "offline list contacted the Store API"
 fi
-printf '424242\tLegacy Name\n' >"$XDG_CACHE_HOME/steamcompat/names.tsv"
+printf '424242\tLegacy Name\n' >"$XDG_CACHE_HOME/prefixvault/names.tsv"
 PATH="$BIN:$PATH" invoke --dir "$STALE/compatdata" list
 assert_row "424242" "Legacy Name" "offline list ignored a legacy cache row"
 
@@ -954,7 +957,7 @@ esac
 expect_ok "hyperlinks off when stdout is not a terminal" --dir "$hyper_compat" list
 assert_no_osc "$OUT" "piped list included a hyperlink"
 
-export STEAMCOMPAT_HYPERLINKS=1
+export PREFIXVAULT_HYPERLINKS=1
 expect_ok "hyperlinks: link" --dir "$hyper_compat" link
 assert_osc_link "$(printf '%-12s' "12345")" "$hyper_prefix" \
   "hyperlinks: App ID 12345 is not a link to its prefix"
@@ -975,6 +978,6 @@ assert_no_osc "$OUT" "list --json included a hyperlink"
 if [ "$(json_first "$OUT")" != "[" ]; then
   fail "hyperlinks: list --json was not a JSON array"
 fi
-unset STEAMCOMPAT_HYPERLINKS
+unset PREFIXVAULT_HYPERLINKS
 
 printf 'ok\n'

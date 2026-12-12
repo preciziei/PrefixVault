@@ -3,14 +3,14 @@ use serde_json::{json, Value};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use steamcompat::{
+use prefixvault::{
     clear_cache, cmp_numeric_id, dir_kb, doctor_report, human_kb, library_rows,
     open_in_file_manager, CacheClear, DoctorReport, Engine, EngineOptions, Error, PrefixInfo,
     SaveHit, NO_SAVES, VERSION,
 };
 
 const USAGE: &str = "\
-Usage: steamcompat [options] [<command>] [args]
+Usage: prefixvault [options] [<command>] [args]
 
 Manage Steam compatdata (Proton prefixes) with real game names.
 
@@ -42,8 +42,9 @@ Options:
 
 Options may be placed before or after the command.
 
-With no --dir and no STEAMCOMPAT_DIR, every existing compatdata library
-is listed together. --dir or STEAMCOMPAT_DIR selects one directory.
+With no --dir and no PREFIXVAULT_DIR, every existing compatdata library
+is listed together. --dir or PREFIXVAULT_DIR selects one directory.
+STEAMCOMPAT_DIR is still read when PREFIXVAULT_DIR is unset.
 libraries always prints every discovered candidate.
 
 An exact App ID match wins over partial matches. Names come from
@@ -55,20 +56,23 @@ one list are one request. Cached names older than a week are refreshed.
 
 list reads each prefix's version file and LastPlayed from
 userdata/<id>/config/localconfig.vdf. One library is one table, recent
-first. saves prints Documents, Saved Games, and AppData under
-pfx/drive_c/users/steamuser when they exist. remove and backup print
-those same paths.
+first. saves prints game folders under pfx/drive_c/users/steamuser
+(Documents, Saved Games, and a game folder inside AppData). remove and
+backup print those same paths.
 
 Environment:
-  STEAMCOMPAT_DIR      Default compatdata directory
+  PREFIXVAULT_DIR      Default compatdata directory
+  STEAMCOMPAT_DIR      Used when PREFIXVAULT_DIR is unset
   XDG_CACHE_HOME       Cache root (default: ~/.cache)
-  STEAMCOMPAT_HYPERLINKS
+  PREFIXVAULT_HYPERLINKS
                        Folder links: 1 on, 0 off (default: on in a terminal)
+  STEAMCOMPAT_HYPERLINKS
+                       Used when PREFIXVAULT_HYPERLINKS is unset
 ";
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "steamcompat",
+    name = "prefixvault",
     disable_help_flag = true,
     disable_version_flag = true,
     disable_help_subcommand = true,
@@ -157,11 +161,11 @@ pub fn entry() -> i32 {
         return 0;
     }
     if parsed.version {
-        println!("steamcompat {VERSION}");
+        println!("prefixvault {VERSION}");
         return 0;
     }
     if parsed.json && !json_allowed(&parsed.command) {
-        eprintln!("steamcompat: --json is only valid with list and doctor");
+        eprintln!("prefixvault: --json is only valid with list and doctor");
         return 1;
     }
     if matches!(parsed.command, Some(Cmd::Gui)) {
@@ -193,7 +197,7 @@ fn execute(parsed: Parsed, links: bool) -> Result<i32, Error> {
     };
     match parsed.command {
         Some(Cmd::Gui) => Ok(0),
-        Some(Cmd::Cache { action: None }) => Err(Error::new("usage: steamcompat cache clear")),
+        Some(Cmd::Cache { action: None }) => Err(Error::new("usage: prefixvault cache clear")),
         Some(Cmd::Cache {
             action: Some(CacheCmd::Clear),
         }) => {
@@ -221,7 +225,7 @@ fn execute(parsed: Parsed, links: bool) -> Result<i32, Error> {
             let mut engine = Engine::open(opts)?;
             engine.prefetch();
             for warning in engine.take_warnings() {
-                eprintln!("steamcompat: {warning}");
+                eprintln!("prefixvault: {warning}");
             }
             match command {
                 None | Some(Cmd::List) => {
@@ -324,7 +328,7 @@ fn cmd_link(engine: &mut Engine, sizes: bool, links: bool) -> Result<(), Error> 
             print_row(&info, sizes, links);
             engine.remove_links_to(compat, &id)?;
             for warning in engine.place_link(compat, &id, &info.name)? {
-                eprintln!("steamcompat: {warning}");
+                eprintln!("prefixvault: {warning}");
             }
         }
         for path in engine.prune(compat)? {
@@ -583,8 +587,9 @@ fn print_saves(hits: &[SaveHit], links: bool, to_stderr: bool) {
     for hit in hits {
         let text = hit.path.display().to_string();
         emit(format!(
-            "{:>8}  {}",
+            "{:>8}  {}  {}",
             human_kb(hit.kb),
+            hit.label,
             osc8(&text, &hit.path, links)
         ));
     }
@@ -633,7 +638,7 @@ pub(crate) fn format_doctor_text(report: &DoctorReport, links: bool) -> String {
         out.push_str(&text);
         out.push('\n');
     };
-    line(format!("steamcompat {}", report.version));
+    line(format!("prefixvault {}", report.version));
     line("jq: ok (built-in)".to_string());
     line("curl: ok".to_string());
     line("tar: ok".to_string());
@@ -661,7 +666,8 @@ pub(crate) fn format_doctor_text(report: &DoctorReport, links: bool) -> String {
             if let Some(dir) = &report.dir_flag {
                 line(format!("  --dir {}", dir.display()));
             } else if let Some(dir) = &report.env_dir {
-                line(format!("  STEAMCOMPAT_DIR {}", dir.display()));
+                let name = report.env_var.as_deref().unwrap_or("PREFIXVAULT_DIR");
+                line(format!("  {name} {}", dir.display()));
             }
         }
         1 => {
@@ -759,7 +765,7 @@ pub(crate) fn format_doctor_json(report: &DoctorReport) -> String {
 }
 
 fn fail(err: Error, links: bool) -> i32 {
-    eprintln!("steamcompat: {}", err.message);
+    eprintln!("prefixvault: {}", err.message);
     for located in &err.matches {
         let path = located.library.join(&located.id);
         let text = path.display().to_string();
@@ -769,7 +775,15 @@ fn fail(err: Error, links: bool) -> i32 {
 }
 
 fn links_enabled() -> bool {
-    if let Ok(value) = std::env::var("STEAMCOMPAT_HYPERLINKS") {
+    let value = std::env::var("PREFIXVAULT_HYPERLINKS")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("STEAMCOMPAT_HYPERLINKS")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
+    if let Some(value) = value {
         match value.as_str() {
             "0" | "off" | "false" | "no" => return false,
             "1" | "on" | "true" | "yes" => return true,
@@ -814,13 +828,13 @@ fn clap_exit(err: clap::Error) -> i32 {
             0
         }
         ErrorKind::DisplayVersion => {
-            println!("steamcompat {VERSION}");
+            println!("prefixvault {VERSION}");
             0
         }
         ErrorKind::InvalidSubcommand => {
             let name = context_string(&err, ContextKind::InvalidSubcommand)
                 .unwrap_or_else(|| "unknown".to_string());
-            eprintln!("steamcompat: unknown command: {name}");
+            eprintln!("prefixvault: unknown command: {name}");
             1
         }
         ErrorKind::UnknownArgument => {
@@ -828,11 +842,11 @@ fn clap_exit(err: clap::Error) -> i32 {
                 context_string(&err, ContextKind::InvalidValue).unwrap_or_default()
             });
             if name.starts_with('-') {
-                eprintln!("steamcompat: unknown option: {name}");
+                eprintln!("prefixvault: unknown option: {name}");
             } else if name.is_empty() {
-                eprintln!("steamcompat: {err}");
+                eprintln!("prefixvault: {err}");
             } else {
-                eprintln!("steamcompat: unknown command: {name}");
+                eprintln!("prefixvault: unknown command: {name}");
             }
             1
         }
@@ -841,9 +855,9 @@ fn clap_exit(err: clap::Error) -> i32 {
             let first = rendered.lines().next().unwrap_or("invalid arguments");
             let first = first.trim_start_matches("error:").trim();
             if first.contains("--dir") && first.contains("value") {
-                eprintln!("steamcompat: --dir requires a path");
+                eprintln!("prefixvault: --dir requires a path");
             } else {
-                eprintln!("steamcompat: {first}");
+                eprintln!("prefixvault: {first}");
             }
             1
         }

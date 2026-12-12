@@ -1,18 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.preciziei.Steamcompat</id>
-  <name>steamcompat</name>
+  <id>io.github.preciziei.PrefixVault</id>
+  <name>PrefixVault</name>
   <summary>Manage Steam Proton prefixes</summary>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <developer_name>preciziei</developer_name>
-  <launchable type="desktop-id">io.github.preciziei.Steamcompat.desktop</launchable>
+  <launchable type="desktop-id">io.github.preciziei.PrefixVault.desktop</launchable>
   <url type="homepage">https://github.com/preciziei/steamcompat</url>
   <description>
-    <p>steamcompat is a Linux desktop app for Steam Proton prefixes. It shows the game name, Proton version, last played, and size, and it can open, back up, or delete a prefix.</p>
+    <p>PrefixVault is a Linux desktop app for Steam Proton prefixes. It shows the game name, Proton version, last played, and size, and it can open, back up, or delete a prefix.</p>
     <p>The same program is the command-line tool. With no command it lists prefixes.</p>
   </description>
   <releases>
+    <release version="2.1.0" date="2026-12-13">
+      <description>
+        <p>PrefixVault is the new name. The window is a Qt interface, and save detection finds the game folder inside AppData.</p>
+      </description>
+    </release>
     <release version="2.0.2" date="2026-12-13">
       <description>
         <p>Flatpak can read Flatpak Steam and libraries under /var/mnt.</p>

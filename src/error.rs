@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-/// A failure the CLI prints as `steamcompat: {message}`.
+/// A failure the CLI prints as `prefixvault: {message}`.
 ///
 /// `matches` is set for an ambiguous query. Those paths are printed after the
-/// message, without the `steamcompat:` prefix.
+/// message, without the `prefixvault:` prefix.
 #[derive(Debug, Clone)]
 pub struct Error {
     pub message: String,
