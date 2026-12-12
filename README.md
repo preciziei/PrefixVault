@@ -13,7 +13,7 @@ Compiling on Aurora can be done in a Distrobox. That is a build workaround, not 
 For Aurora and other immutable desktops, install the Flatpak from the [release](https://github.com/preciziei/steamcompat/releases):
 
 ```sh
-flatpak install --user steamcompat-2.0.1-x86_64.flatpak
+flatpak install --user steamcompat-2.0.2-x86_64.flatpak
 ```
 
 Open `steamcompat` from the app grid. The command line inside the sandbox:
@@ -24,7 +24,7 @@ flatpak run --command=steamcompat io.github.preciziei.Steamcompat -- list
 
 ### Linux tarball
 
-For a traditional desktop, unpack `steamcompat-2.0.1-x86_64-linux.tar.gz` from the same release and run `./install.sh`. It installs the binary, desktop file, and icon under `~/.local`. `~/.local/bin` must be on `PATH`. The host still needs `fontconfig`, `libxkbcommon`, and Wayland, which a desktop install already has.
+For a traditional desktop, unpack `steamcompat-2.0.2-x86_64-linux.tar.gz` from the same release and run `./install.sh`. It installs the binary, desktop file, and icon under `~/.local`. `~/.local/bin` must be on `PATH`. The host still needs `fontconfig`, `libxkbcommon`, and Wayland, which a desktop install already has.
 
 ### From source
 

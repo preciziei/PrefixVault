@@ -13,6 +13,11 @@
     <p>The same program is the command-line tool. With no command it lists prefixes.</p>
   </description>
   <releases>
+    <release version="2.0.2" date="2026-12-13">
+      <description>
+        <p>Flatpak can read Flatpak Steam and libraries under /var/mnt.</p>
+      </description>
+    </release>
     <release version="2.0.1" date="2026-12-12">
       <description>
         <p>Flatpak builds with the Freedesktop 26.08 SDK so the bundled Rust compiler can build the current dependencies.</p>

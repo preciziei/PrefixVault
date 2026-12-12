@@ -11,6 +11,9 @@ finish-args:
   - --socket=wayland
   - --share=network
   - --filesystem=host
+  # host excludes /var, including another app's ~/.var/app and atomic extra-drive mounts.
+  - --filesystem=~/.var/app/com.valvesoftware.Steam:rw
+  - --filesystem=/var/mnt:rw
   - --talk-name=org.freedesktop.Flatpak
 modules:
   - name: steamcompat
