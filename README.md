@@ -1,19 +1,39 @@
 # steamcompat
 
-Manage Steam `compatdata` (Proton prefixes) with real game names instead of numeric App IDs.
+Linux desktop app for Steam Proton prefixes (`compatdata`). It shows the game name, Proton version, last played, and size, and it can open, back up, or delete a prefix. The same program is the command-line tool.
 
-Running `steamcompat` only lists prefixes. `steamcompat link` is the step that creates named symlinks.
+Version 2.0.0 replaces the shell script with this Rust application. The commands are unchanged. With no command, `steamcompat` still lists prefixes. The app grid entry and `steamcompat gui` open the window. `steamcompat link` is the step that creates named symlinks.
+
+Compiling on Aurora can be done in a Distrobox. That is a build workaround, not the install path. Install the Flatpak.
 
 ## Install
 
-Build the binary with Rust:
+### Flatpak
+
+For Aurora and other immutable desktops, install the Flatpak from the [release](https://github.com/preciziei/steamcompat/releases):
+
+```sh
+flatpak install --user steamcompat-2.0.0-x86_64.flatpak
+```
+
+Open `steamcompat` from the app grid. The command line inside the sandbox:
+
+```sh
+flatpak run --command=steamcompat io.github.preciziei.Steamcompat -- list
+```
+
+### Linux tarball
+
+For a traditional desktop, unpack `steamcompat-2.0.0-x86_64-linux.tar.gz` from the same release and run `./install.sh`. It installs the binary, desktop file, and icon under `~/.local`. `~/.local/bin` must be on `PATH`. The host still needs `fontconfig`, `libxkbcommon`, and Wayland, which a desktop install already has.
+
+### From source
 
 ```sh
 cargo build --release
 cargo install --path .
 ```
 
-The desktop window is `steamcompat gui`. Linux builds need `pkg-config`, `libxkbcommon`, Wayland, and fontconfig development files.
+Linux builds need `pkg-config`, `libxkbcommon`, Wayland, and fontconfig development files.
 
 ```sh
 # Fedora
@@ -22,7 +42,9 @@ sudo dnf install pkgconf-pkg-config libxkbcommon-devel wayland-devel fontconfig-
 sudo apt-get install pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev
 ```
 
-`brew tap preciziei/tools && brew install steamcompat` still tracks release tags. The tap formula has to build this Cargo project; name lookups, VDF parsing, and `.tar.gz` archives no longer need `jq`, `curl`, or `tar`.
+### Homebrew
+
+`brew tap preciziei/tools && brew install steamcompat` tracks release tags and builds this Cargo project. Name lookups, VDF parsing, and `.tar.gz` archives do not need `jq`, `curl`, or `tar`.
 
 ## Usage
 
@@ -133,7 +155,7 @@ Each cache row is `appid`, a unix timestamp, and the name, separated by tabs. A 
 
 ## Desktop
 
-`steamcompat gui` opens the window. With no command, the tool still lists prefixes.
+`steamcompat gui` opens the window, and so does the installed desktop entry. With no command, the tool still lists prefixes.
 
 The toolbar filters by name or App ID, picks one library or all of them, and can stay offline. Refresh, Link Named Folder, Prune, and Doctor use the same library rules as the CLI. The table shows the game, App ID, Proton version, last played, size, and whether the prefix is installed, an orphan, the shared prefix, or a non-Steam shortcut. Sizes are filled in after the window opens.
 

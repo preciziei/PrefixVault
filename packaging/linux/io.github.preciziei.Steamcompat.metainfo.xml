@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.preciziei.Steamcompat</id>
+  <name>steamcompat</name>
+  <summary>Manage Steam Proton prefixes</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <developer_name>preciziei</developer_name>
+  <launchable type="desktop-id">io.github.preciziei.Steamcompat.desktop</launchable>
+  <url type="homepage">https://github.com/preciziei/steamcompat</url>
+  <description>
+    <p>steamcompat is a Linux desktop app for Steam Proton prefixes. It shows the game name, Proton version, last played, and size, and it can open, back up, or delete a prefix.</p>
+    <p>The same program is the command-line tool. With no command it lists prefixes.</p>
+  </description>
+  <releases>
+    <release version="2.0.0" date="2026-12-12">
+      <description>
+        <p>Rust application with a desktop window. Command-line commands are unchanged.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -1,0 +1,87 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev flatpak flatpak-builder
+      - name: Build the release binary
+        run: cargo build --release --locked
+      - name: Pack the Linux tarball
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          stage=$(mktemp -d)
+          install -Dm755 target/release/steamcompat "$stage/steamcompat"
+          install -Dm755 packaging/linux/install.sh "$stage/install.sh"
+          install -Dm644 packaging/linux/io.github.preciziei.Steamcompat.desktop \
+            "$stage/io.github.preciziei.Steamcompat.desktop"
+          install -Dm644 packaging/linux/io.github.preciziei.Steamcompat.svg \
+            "$stage/io.github.preciziei.Steamcompat.svg"
+          tar -C "$stage" -czf "steamcompat-${version}-x86_64-linux.tar.gz" \
+            steamcompat \
+            install.sh \
+            io.github.preciziei.Steamcompat.desktop \
+            io.github.preciziei.Steamcompat.svg
+      - name: Install the Flatpak SDK
+        run: |
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y flathub \
+            org.freedesktop.Platform//24.08 \
+            org.freedesktop.Sdk//24.08 \
+            org.freedesktop.Sdk.Extension.rust-stable//24.08
+      - name: Vendor crates for the offline Flatpak build
+        run: |
+          rm -rf target
+          cargo vendor vendor
+          mkdir -p .cargo
+          printf '%s\n' \
+            '[source.crates-io]' \
+            'replace-with = "vendored-sources"' \
+            '' \
+            '[source.vendored-sources]' \
+            'directory = "vendor"' \
+            > .cargo/config.toml
+      - name: Build the Flatpak bundle
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          flatpak-builder --disable-rofiles-fuse --force-clean --repo=repo \
+            build-dir packaging/linux/io.github.preciziei.Steamcompat.yml
+          flatpak build-bundle repo "steamcompat-${version}-x86_64.flatpak" \
+            io.github.preciziei.Steamcompat
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          {
+            printf 'steamcompat %s is the Linux desktop app for Steam Proton prefixes. Command-line commands are unchanged.\n\n' "$version"
+            printf '## Flatpak\n\n'
+            printf 'For Aurora and other immutable desktops:\n\n'
+            printf '```sh\n'
+            printf 'flatpak install --user steamcompat-%s-x86_64.flatpak\n' "$version"
+            printf '```\n\n'
+            printf 'Open steamcompat from the app grid. The command line inside the sandbox:\n\n'
+            printf '```sh\n'
+            printf 'flatpak run --command=steamcompat io.github.preciziei.Steamcompat -- list\n'
+            printf '```\n\n'
+            printf '## Linux tarball\n\n'
+            printf 'Unpack `steamcompat-%s-x86_64-linux.tar.gz` and run `./install.sh`. It installs the binary, desktop file, and icon under `~/.local`. `~/.local/bin` must be on `PATH`.\n' "$version"
+          } > release-notes.md
+          gh release create "$GITHUB_REF_NAME" \
+            "steamcompat-${version}-x86_64-linux.tar.gz" \
+            "steamcompat-${version}-x86_64.flatpak" \
+            --title "steamcompat ${version}" \
+            --notes-file release-notes.md

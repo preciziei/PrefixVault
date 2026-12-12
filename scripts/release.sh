@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Set the next steamcompat version. You commit and push from GitHub Desktop.
-# After that, this script creates vX.Y.Z and pushes the tag, which updates Homebrew.
+# After that, this script creates vX.Y.Z and pushes the tag.
+# The tag publishes the GitHub release (Flatpak and Linux tarball) and updates Homebrew.
 #
 # Usage, from the steamcompat repo:
 #   bash scripts/release.sh
@@ -94,4 +95,4 @@ else
 fi
 
 git push origin "$tag"
-printf 'Pushed %s. The Homebrew workflow updates the formula from this tag.\n' "$tag"
+printf 'Pushed %s. The tag publishes the GitHub release and updates Homebrew.\n' "$tag"

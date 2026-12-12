@@ -140,18 +140,26 @@ fn command_exists(bin: &str) -> bool {
 }
 
 pub fn open_in_file_manager(path: &Path) -> Result<(), Error> {
+    if std::env::var_os("FLATPAK_ID").is_some() {
+        return run_opener(path, "flatpak-spawn", &["--host", "xdg-open"]);
+    }
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
-    if !command_exists(opener) {
+    run_opener(path, opener, &[])
+}
+
+fn run_opener(path: &Path, program: &str, prefix: &[&str]) -> Result<(), Error> {
+    if !command_exists(program) {
         return Err(Error::new(format!(
-            "cannot open {}: {opener} not found",
+            "cannot open {}: {program} not found",
             path.display()
         )));
     }
-    let status = Command::new(opener)
+    let status = Command::new(program)
+        .args(prefix)
         .arg(path)
         .status()
         .map_err(|_| Error::new(format!("could not open {}", path.display())))?;
