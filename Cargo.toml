@@ -1,11 +1,11 @@
 [package]
 name = "steamcompat"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Manage Steam compatdata (Proton prefixes) with real game names"
 license = "MIT"
 repository = "https://github.com/preciziei/steamcompat"
-rust-version = "1.80"
+rust-version = "1.96"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

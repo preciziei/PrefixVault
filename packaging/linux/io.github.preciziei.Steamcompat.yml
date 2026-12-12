@@ -1,6 +1,6 @@
 id: io.github.preciziei.Steamcompat
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -20,6 +20,7 @@ modules:
       env:
         CARGO_HOME: /run/build/steamcompat/cargo
     build-commands:
+      - rustc --version
       - cargo --locked --offline build --release
       - install -Dm755 target/release/steamcompat -t /app/bin
       - printf '%s\n' '#!/bin/sh' 'set -eu' 'exec steamcompat gui' > /app/bin/steamcompat-gui
