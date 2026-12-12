@@ -9,6 +9,7 @@ jobs:
   formula:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - name: Checksum the tag archive
         id: sha
         env:
@@ -29,6 +30,7 @@ jobs:
           SHA: ${{ steps.sha.outputs.sha }}
         run: |
           formula=homebrew-tools/Formula/steamcompat.rb
+          cp packaging/homebrew/steamcompat.rb "$formula"
           sed -i -E "s#^  url \".*\"#  url \"$URL\"#" "$formula"
           sed -i -E "s#^  sha256 \".*\"#  sha256 \"$SHA\"#" "$formula"
           git -C homebrew-tools add Formula/steamcompat.rb

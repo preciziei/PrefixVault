@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=steamcompat
+Comment=Manage Steam Proton prefixes
+Exec=steamcompat gui
+Icon=io.github.preciziei.Steamcompat
+Terminal=false
+Type=Application
+Categories=Game;Utility;
+StartupWMClass=steamcompat

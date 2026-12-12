@@ -1,0 +1,6 @@
+/target
+.deps
+/vendor/
+/.flatpak-builder/
+/build-dir/
+/repo/

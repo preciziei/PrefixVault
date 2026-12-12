@@ -6,6 +6,14 @@ set -eu
 set -o pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "${STEAMCOMPAT_BIN:-}" ]; then
+  if [ -x "$ROOT/target/debug/steamcompat" ]; then
+    STEAMCOMPAT_BIN="$ROOT/target/debug/steamcompat"
+  else
+    printf 'STEAMCOMPAT_BIN is not set\n' >&2
+    exit 1
+  fi
+fi
 OUT=""
 ERR=""
 EC=0
@@ -34,13 +42,22 @@ fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/steamcompat-smoke.XXXXXX") || fail "mktemp failed"
 TMP=$(cd "$TMP" && pwd -P)
-trap 'rm -rf "$TMP"' EXIT
+API_PID=""
+cleanup() {
+  if [ -n "${API_PID:-}" ]; then
+    kill "$API_PID" 2>/dev/null || true
+    wait "$API_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
 
 HOME="$TMP/home"
 XDG_CACHE_HOME="$TMP/xdg-cache"
 export HOME XDG_CACHE_HOME
 unset STEAMCOMPAT_DIR || true
 unset STEAMCOMPAT_HYPERLINKS || true
+unset STEAMCOMPAT_API_URL || true
 unset CDPATH || true
 mkdir -p "$HOME" "$XDG_CACHE_HOME"
 
@@ -54,25 +71,25 @@ write_name() {
 }
 
 invoke() {
-  LAST_CMD="bash $(printf '%q' "$ROOT/steamcompat") --offline"
+  LAST_CMD="$(printf '%q' "$STEAMCOMPAT_BIN") --offline"
   local arg
   for arg in "$@"; do
     LAST_CMD="$LAST_CMD $(printf '%q' "$arg")"
   done
   set +e
-  bash "$ROOT/steamcompat" --offline "$@" >"$OUT" 2>"$ERR"
+  "$STEAMCOMPAT_BIN" --offline "$@" >"$OUT" 2>"$ERR"
   EC=$?
   set -e
 }
 
 invoke_online() {
-  LAST_CMD="bash $(printf '%q' "$ROOT/steamcompat")"
+  LAST_CMD="$(printf '%q' "$STEAMCOMPAT_BIN")"
   local arg
   for arg in "$@"; do
     LAST_CMD="$LAST_CMD $(printf '%q' "$arg")"
   done
   set +e
-  bash "$ROOT/steamcompat" "$@" >"$OUT" 2>"$ERR"
+  "$STEAMCOMPAT_BIN" "$@" >"$OUT" 2>"$ERR"
   EC=$?
   set -e
 }
@@ -516,9 +533,9 @@ fi
 if [ "$HAVE_PYTHON3" -eq 0 ]; then
   printf 'skip: python3 not found; not parsing doctor --json\n' >&2
 else
-  expected_version=$(sed -n 's/^VERSION="\([^"]*\)"$/\1/p' "$ROOT/steamcompat")
+  expected_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)
   if [ -z "$expected_version" ]; then
-    fail "assertion 9: VERSION is missing from steamcompat"
+    fail "assertion 9: version is missing from Cargo.toml"
   fi
   set +e
   python3 -c '
@@ -686,9 +703,9 @@ fi
 NOYES="$TMP/remove-noyes/steamapps"
 mkdir -p "$NOYES/compatdata/321/pfx"
 printf 'still-here\n' >"$NOYES/compatdata/321/pfx/file.txt"
-LAST_CMD="bash $(printf '%q' "$ROOT/steamcompat") --offline --dir $(printf '%q' "$NOYES/compatdata") remove 321 </dev/null"
+LAST_CMD="$(printf '%q' "$STEAMCOMPAT_BIN") --offline --dir $(printf '%q' "$NOYES/compatdata") remove 321 </dev/null"
 set +e
-bash "$ROOT/steamcompat" --offline --dir "$NOYES/compatdata" remove 321 </dev/null >"$OUT" 2>"$ERR"
+"$STEAMCOMPAT_BIN" --offline --dir "$NOYES/compatdata" remove 321 </dev/null >"$OUT" 2>"$ERR"
 EC=$?
 set -e
 if [ "$EC" -eq 0 ]; then
@@ -769,9 +786,49 @@ chmod +x "$BIN/curl"
 STALE="$TMP/stale-lib/steamapps"
 mkdir -p "$STALE/compatdata/424242" "$XDG_CACHE_HOME/steamcompat"
 
-if ! command -v jq >/dev/null 2>&1; then
-  printf 'skip: jq not found; not testing the Store batch or cache refresh\n' >&2
+if [ "$HAVE_PYTHON3" -eq 0 ]; then
+  printf 'skip: python3 not found; not testing the Store batch or cache refresh\n' >&2
 else
+  cat >"$TMP/api_server.py" <<'PY'
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(os.environ["CURL_LOG"], "a", encoding="utf-8") as handle:
+            handle.write(self.path + "\n")
+        with open(os.environ["CURL_BODY"], "r", encoding="utf-8") as handle:
+            body = handle.read().encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        return
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+PY
+  python3 "$TMP/api_server.py" >"$TMP/api.port" &
+  API_PID=$!
+  ready=0
+  i=0
+  while [ "$i" -lt 50 ]; do
+    if [ -s "$TMP/api.port" ]; then
+      ready=1
+      break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  if [ "$ready" -ne 1 ]; then
+    fail "api stub did not start"
+  fi
+  PORT=$(tr -d '[:space:]' <"$TMP/api.port")
+  export STEAMCOMPAT_API_URL="http://127.0.0.1:${PORT}/api/appdetails?appids="
   API="$TMP/api-lib/steamapps"
   mkdir -p "$API/compatdata/100" "$API/compatdata/200" "$API/compatdata/300"
   cat >"$CURL_BODY" <<'EOF'
