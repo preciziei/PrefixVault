@@ -25,6 +25,7 @@ struct PvHost {
     void (*on_delete)(void *ctx);
     void (*on_open_folder)(void *ctx, int row);
     void (*on_open_saves)(void *ctx, int row);
+    void (*on_open_game)(void *ctx, int row);
     void (*on_filter)(void *ctx, const char *text);
     void (*on_hide_proton)(void *ctx, int hide);
     void (*on_library)(void *ctx, int index);

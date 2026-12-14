@@ -2,9 +2,19 @@ use std::collections::HashMap;
 
 /// First `"name"` value in an app manifest. Empty names are ignored.
 pub(crate) fn manifest_name(text: &str) -> Option<String> {
+    manifest_value(text, "name")
+}
+
+/// First `"installdir"` value in an app manifest. Empty values are ignored.
+pub(crate) fn manifest_installdir(text: &str) -> Option<String> {
+    manifest_value(text, "installdir")
+}
+
+fn manifest_value(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("\"{key}\"");
     for line in text.split('\n') {
         let line = line.trim_end_matches('\r').trim_start();
-        let Some(rest) = line.strip_prefix("\"name\"") else {
+        let Some(rest) = line.strip_prefix(&prefix) else {
             continue;
         };
         let Some(rest) = rest.trim_start().strip_prefix('"') else {
@@ -13,9 +23,9 @@ pub(crate) fn manifest_name(text: &str) -> Option<String> {
         let Some(end) = rest.find('"') else {
             continue;
         };
-        let name = &rest[..end];
-        if !name.is_empty() {
-            return Some(name.to_string());
+        let value = &rest[..end];
+        if !value.is_empty() {
+            return Some(value.to_string());
         }
     }
     None
@@ -293,6 +303,13 @@ mod tests {
         }
         assert_eq!(map.get("12345"), Some(&1_700_000_000));
         assert_eq!(map.get("424242"), Some(&1_800_000_000));
+    }
+
+    #[test]
+    fn manifest_value_skips_empty_and_reads_installdir() {
+        let text = "\"name\"\t\t\"\"\n\"name\"\t\t\"Hades\"\n\"installdir\"\t\t\"Hades\"\n";
+        assert_eq!(manifest_name(text).as_deref(), Some("Hades"));
+        assert_eq!(manifest_installdir(text).as_deref(), Some("Hades"));
     }
 
     #[test]

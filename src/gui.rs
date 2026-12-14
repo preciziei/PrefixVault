@@ -32,6 +32,7 @@ struct PvHost {
     on_delete: Option<extern "C" fn(*mut c_void)>,
     on_open_folder: Option<extern "C" fn(*mut c_void, c_int)>,
     on_open_saves: Option<extern "C" fn(*mut c_void, c_int)>,
+    on_open_game: Option<extern "C" fn(*mut c_void, c_int)>,
     on_filter: Option<extern "C" fn(*mut c_void, *const c_char)>,
     on_hide_proton: Option<extern "C" fn(*mut c_void, c_int)>,
     on_library: Option<extern "C" fn(*mut c_void, c_int)>,
@@ -172,6 +173,7 @@ pub fn run(dir: Option<PathBuf>, offline: bool) -> i32 {
         on_delete: Some(on_delete),
         on_open_folder: Some(on_open_folder),
         on_open_saves: Some(on_open_saves),
+        on_open_game: Some(on_open_game),
         on_filter: Some(on_filter),
         on_hide_proton: Some(on_hide_proton),
         on_library: Some(on_library),
@@ -334,6 +336,25 @@ extern "C" fn on_open_folder(ctx: *mut c_void, row: c_int) {
             return;
         };
         if let Err(err) = open_in_file_manager(&info.path) {
+            show_message(app, &err.message, 8000);
+        }
+    });
+}
+
+extern "C" fn on_open_game(ctx: *mut c_void, row: c_int) {
+    with_app(ctx, |app| {
+        let Some(info) = info_at(app, row) else {
+            return;
+        };
+        let engine = Engine::load(EngineOptions {
+            dir_flag: None,
+            offline: true,
+        });
+        let Some(path) = engine.game_dir(&info.library, &info.appid) else {
+            show_message(app, "No game folder for this prefix.", 8000);
+            return;
+        };
+        if let Err(err) = open_in_file_manager(&path) {
             show_message(app, &err.message, 8000);
         }
     });

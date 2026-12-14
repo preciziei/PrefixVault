@@ -37,7 +37,7 @@
 
 namespace {
 
-enum class RowAction { None, Folder, Saves };
+enum class RowAction { None, Open };
 
 struct RowMetrics {
     int icon = 0;
@@ -84,25 +84,20 @@ RowMetrics row_metrics(const QStyle *style, const QFont &font, const QWidget *wi
     return metrics;
 }
 
-QRect action_rect(const QRect &cell, const RowMetrics &metrics, int slot_from_right) {
+QRect folder_rect(const QRect &cell, const RowMetrics &metrics) {
     const int width = metrics.button.width();
     const int height = metrics.button.height();
-    const int x = cell.right() - metrics.margin - width - slot_from_right * (metrics.gap + width) + 1;
+    const int x = cell.left() + metrics.margin;
     const int y = cell.center().y() - height / 2;
     return QRect(x, y, width, height);
 }
 
-QRect saves_rect(const QRect &cell, const RowMetrics &metrics) {
-    return action_rect(cell, metrics, 0);
-}
-
-QRect folder_rect(const QRect &cell, const RowMetrics &metrics) {
-    return action_rect(cell, metrics, 1);
+int name_gap(const RowMetrics &metrics) {
+    return metrics.gap + metrics.margin;
 }
 
 RowAction action_at(const QRect &cell, const RowMetrics &metrics, const QPoint &pos) {
-    if (saves_rect(cell, metrics).contains(pos)) return RowAction::Saves;
-    if (folder_rect(cell, metrics).contains(pos)) return RowAction::Folder;
+    if (folder_rect(cell, metrics).contains(pos)) return RowAction::Open;
     return RowAction::None;
 }
 
@@ -190,44 +185,25 @@ public:
         style->drawControl(QStyle::CE_ItemViewItem, &background, painter, widget);
 
         const RowMetrics metrics = row_metrics(style, option.font, widget);
-        const QRect folder = folder_rect(option.rect, metrics);
-        const QRect saves = saves_rect(option.rect, metrics);
         const bool row_hovered = hover_index == index;
         const bool row_pressed = pressed_index == index;
 
         painter->save();
         painter->setClipRect(option.rect);
+        const QRect folder = folder_rect(option.rect, metrics);
         draw_action(
             painter,
             folder,
             theme_icon("folder", "document-open"),
             metrics,
-            row_hovered && hover_action == RowAction::Folder,
-            row_pressed && pressed_action == RowAction::Folder,
-            widget);
-        draw_action(
-            painter,
-            saves,
-            theme_icon("document-save", "media-floppy"),
-            metrics,
-            row_hovered && hover_action == RowAction::Saves,
-            row_pressed && pressed_action == RowAction::Saves,
+            row_hovered && hover_action == RowAction::Open,
+            row_pressed && pressed_action == RowAction::Open,
             widget);
 
         QRect text_rect = option.rect;
-        text_rect.setLeft(option.rect.left() + metrics.margin);
-        text_rect.setRight(folder.left() - metrics.gap);
+        text_rect.setLeft(folder.right() + 1 + name_gap(metrics));
+        text_rect.setRight(option.rect.right() - metrics.margin);
         painter->setClipRect(text_rect.intersected(option.rect));
-        QIcon icon = theme_icon("applications-games", "applications-other");
-        if (!icon.isNull() && text_rect.width() >= metrics.icon) {
-            const QRect icon_rect(
-                text_rect.left(),
-                text_rect.center().y() - metrics.icon / 2,
-                metrics.icon,
-                metrics.icon);
-            icon.paint(painter, icon_rect);
-            text_rect.setLeft(icon_rect.right() + metrics.gap);
-        }
         if (text_rect.width() > 0) {
             painter->setPen(option.palette.color(
                 option.state & QStyle::State_Selected ? QPalette::HighlightedText : QPalette::Text));
@@ -255,6 +231,7 @@ public:
 private:
     void set_hover(const QModelIndex &index, RowAction action);
     void repaint_row(const QModelIndex &index);
+    void show_open_menu(const QRect &button, int row);
 
     PvWindow *window;
     QPersistentModelIndex hover_index;
@@ -368,17 +345,31 @@ bool NameDelegate::editorEvent(
     }
     if (event->type() == QEvent::MouseButtonRelease) {
         const bool same = pressed_index == index && pressed_action == action;
+        const int row = index.row();
+        const QRect button = folder_rect(option.rect, metrics);
         pressed_index = QModelIndex();
         pressed_action = RowAction::None;
         repaint_row(index);
-        if (same && action == RowAction::Folder && window->host.on_open_folder) {
-            window->host.on_open_folder(window->host.ctx, index.row());
-        }
-        if (same && action == RowAction::Saves && window->host.on_open_saves) {
-            window->host.on_open_saves(window->host.ctx, index.row());
-        }
+        if (same) show_open_menu(button, row);
     }
     return true;
+}
+
+void NameDelegate::show_open_menu(const QRect &button, int row) {
+    QWidget *viewport = window->table ? window->table->viewport() : nullptr;
+    if (!viewport) return;
+    QMenu menu(viewport);
+    QAction *prefix = menu.addAction(QStringLiteral("Open prefix"));
+    QAction *saves = menu.addAction(QStringLiteral("View saves"));
+    QAction *game = menu.addAction(QStringLiteral("Open game folder"));
+    QAction *chosen = menu.exec(viewport->mapToGlobal(button.bottomLeft()));
+    if (chosen == prefix && window->host.on_open_folder) {
+        window->host.on_open_folder(window->host.ctx, row);
+    } else if (chosen == saves && window->host.on_open_saves) {
+        window->host.on_open_saves(window->host.ctx, row);
+    } else if (chosen == game && window->host.on_open_game) {
+        window->host.on_open_game(window->host.ctx, row);
+    }
 }
 
 bool NameDelegate::helpEvent(
@@ -389,11 +380,8 @@ bool NameDelegate::helpEvent(
     if (event->type() == QEvent::ToolTip) {
         const RowMetrics metrics = row_metrics(view->style(), option.font, view);
         const RowAction action = action_at(option.rect, metrics, event->pos());
-        const char *tip = nullptr;
-        if (action == RowAction::Folder) tip = "View folder";
-        if (action == RowAction::Saves) tip = "View saves";
-        if (tip) {
-            QToolTip::showText(event->globalPos(), QString::fromUtf8(tip), view->viewport());
+        if (action == RowAction::Open) {
+            QToolTip::showText(event->globalPos(), QStringLiteral("Open"), view->viewport());
             return true;
         }
         QToolTip::hideText();

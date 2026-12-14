@@ -18,7 +18,9 @@ use crate::util::{
     dir_is_writable, env_compat_setting, link_dir_of, missing_compat_message, read_text,
     steamapps_of, usable_compat,
 };
-use crate::vdf::{manifest_name, note_last_played, parse_last_played, parse_shortcuts};
+use crate::vdf::{
+    manifest_installdir, manifest_name, note_last_played, parse_last_played, parse_shortcuts,
+};
 
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -167,6 +169,27 @@ impl Engine {
             }
         }
         rows
+    }
+
+    /// Installed game directory: `steamapps/common/<installdir>` from the manifest
+    /// in this library, then in other discovered libraries.
+    pub fn game_dir(&self, compat: &Path, id: &str) -> Option<PathBuf> {
+        for steam in self.steamapps_search(compat) {
+            let Some(text) = read_text(&manifest_path(&steam, id)) else {
+                continue;
+            };
+            let Some(dir) = manifest_installdir(&text) else {
+                continue;
+            };
+            if !is_install_folder_name(&dir) {
+                continue;
+            }
+            let path = steam.join("common").join(dir);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        None
     }
 
     pub fn is_orphan(&self, compat: &Path, id: &str) -> bool {
@@ -438,27 +461,27 @@ impl Engine {
         }
     }
 
-    fn has_manifest(&self, compat: &Path, id: &str) -> bool {
-        let mut checked = Vec::new();
+    fn steamapps_search(&self, compat: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
         if let Some(steam) = steamapps_of(compat) {
-            if manifest_path(&steam, id).is_file() {
-                return true;
-            }
-            checked.push(steam);
+            out.push(steam);
         }
         for candidate in &self.candidates {
             let Some(steam) = steamapps_of(candidate) else {
                 continue;
             };
-            if checked.iter().any(|seen| seen == &steam) {
+            if out.iter().any(|seen| seen == &steam) {
                 continue;
             }
-            if manifest_path(&steam, id).is_file() {
-                return true;
-            }
-            checked.push(steam);
+            out.push(steam);
         }
-        false
+        out
+    }
+
+    fn has_manifest(&self, compat: &Path, id: &str) -> bool {
+        self.steamapps_search(compat)
+            .iter()
+            .any(|steam| manifest_path(steam, id).is_file())
     }
 
     fn ensure_last_played(&mut self) {
@@ -612,6 +635,75 @@ fn manifest_path(steamapps: &Path, id: &str) -> PathBuf {
     steamapps.join(format!("appmanifest_{id}.acf"))
 }
 
+fn is_install_folder_name(dir: &str) -> bool {
+    !dir.is_empty() && dir != "." && dir != ".." && !dir.contains(['/', '\\'])
+}
+
 fn is_numeric_query(query: &str) -> bool {
     !query.is_empty() && query.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempSteam(PathBuf);
+
+    impl TempSteam {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("prefixvault-game-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("steamapps/common/Hades")).unwrap();
+            fs::create_dir_all(root.join("steamapps/compatdata")).unwrap();
+            Self(root)
+        }
+
+        fn steamapps(&self) -> PathBuf {
+            self.0.join("steamapps")
+        }
+    }
+
+    impl Drop for TempSteam {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn game_dir_uses_installdir_under_common() {
+        let temp = TempSteam::new();
+        let steamapps = temp.steamapps();
+        fs::write(
+            steamapps.join("appmanifest_1145360.acf"),
+            "\"name\" \"Hades\"\n\"installdir\" \"Hades\"\n",
+        )
+        .unwrap();
+        fs::write(
+            steamapps.join("appmanifest_4242424242.acf"),
+            "\"installdir\" \"NotInstalled\"\n",
+        )
+        .unwrap();
+        fs::write(
+            steamapps.join("appmanifest_4242424243.acf"),
+            "\"installdir\" \"../Hades\"\n",
+        )
+        .unwrap();
+
+        let engine = Engine::load(EngineOptions {
+            dir_flag: None,
+            offline: true,
+        });
+        let compat = steamapps.join("compatdata");
+        let found = engine.game_dir(&compat, "1145360").unwrap();
+        assert_eq!(
+            found,
+            fs::canonicalize(&steamapps)
+                .unwrap()
+                .join("common")
+                .join("Hades")
+        );
+        assert!(engine.game_dir(&compat, "4242424242").is_none());
+        assert!(engine.game_dir(&compat, "4242424243").is_none());
+    }
 }
