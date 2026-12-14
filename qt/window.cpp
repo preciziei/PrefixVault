@@ -27,6 +27,7 @@
 #include <QStyle>
 #include <QStyledItemDelegate>
 #include <QStyleOptionToolButton>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTableView>
 #include <QTimer>
@@ -158,21 +159,15 @@ QToolButton *tool_button(const QString &text, const char *icon, const char *fall
     return button;
 }
 
-QWidget *group_box(const QString &caption, const QList<QToolButton *> &buttons) {
+QWidget *group_box(const QList<QToolButton *> &buttons) {
     auto *frame = new QFrame;
     frame->setFrameShape(QFrame::StyledPanel);
-    auto *layout = new QVBoxLayout(frame);
-    layout->setContentsMargins(8, 8, 8, 4);
+    auto *layout = new QHBoxLayout(frame);
+    layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(4);
-    auto *row = new QHBoxLayout;
-    row->setSpacing(4);
     for (QToolButton *button : buttons) {
-        row->addWidget(button);
+        layout->addWidget(button);
     }
-    layout->addLayout(row);
-    auto *label = new QLabel(caption);
-    label->setAlignment(Qt::AlignHCenter);
-    layout->addWidget(label);
     return frame;
 }
 
@@ -301,6 +296,9 @@ public:
     QDialog *backup_dialog = nullptr;
     QLineEdit *backup_edit = nullptr;
     QLabel *backup_error = nullptr;
+    QTabWidget *tabs = nullptr;
+    bool tools_collapsed = false;
+    int tools_index = 0;
 
     void set_rows(const PvRow *rows, size_t count, int selected);
     void set_libraries(const char *const *names, size_t count, int index);
@@ -438,21 +436,43 @@ PvWindow::PvWindow(PvHost host) : host(host) {
     backup_button->setEnabled(false);
     delete_button->setEnabled(false);
 
-    auto *tabs = new QTabWidget;
+    tabs = new QTabWidget;
     auto *prefixes = new QWidget;
     auto *prefix_row = new QHBoxLayout(prefixes);
     prefix_row->setContentsMargins(8, 8, 8, 8);
-    prefix_row->addWidget(group_box(QStringLiteral("Library"), {refresh}));
-    prefix_row->addWidget(group_box(QStringLiteral("Prefix"), {backup_button, delete_button}));
+    prefix_row->addWidget(group_box({refresh}));
+    prefix_row->addWidget(group_box({backup_button, delete_button}));
     prefix_row->addStretch(1);
     auto *tools = new QWidget;
     auto *tools_row = new QHBoxLayout(tools);
     tools_row->setContentsMargins(8, 8, 8, 8);
-    tools_row->addWidget(group_box(QStringLiteral("Links"), {link, prune}));
-    tools_row->addWidget(group_box(QStringLiteral("Check"), {doctor}));
+    tools_row->addWidget(group_box({link, prune}));
+    tools_row->addWidget(group_box({doctor}));
     tools_row->addStretch(1);
     tabs->addTab(prefixes, QStringLiteral("Prefixes"));
     tabs->addTab(tools, QStringLiteral("Tools"));
+    if (auto *bar = tabs->findChild<QTabBar *>()) {
+        connect(bar, &QTabBar::tabBarClicked, this, [this, bar](int index) {
+            const bool collapse_now = index == this->tools_index && !this->tools_collapsed;
+            this->tools_collapsed = collapse_now;
+            this->tools_index = index;
+            QWidget *page = this->tabs->widget(index);
+            if (collapse_now) {
+                if (page) {
+                    page->setMaximumHeight(0);
+                    page->hide();
+                }
+                const int bar_height = qMax(bar->height(), bar->sizeHint().height());
+                this->tabs->setMaximumHeight(bar_height);
+            } else {
+                if (page) {
+                    page->setMaximumHeight(QWIDGETSIZE_MAX);
+                    page->show();
+                }
+                this->tabs->setMaximumHeight(QWIDGETSIZE_MAX);
+            }
+        });
+    }
 
     auto *filter = new QToolButton;
     filter->setIcon(theme_icon("view-filter", "edit-find"));
