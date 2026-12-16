@@ -3,14 +3,17 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QClipboard>
 #include <QDialog>
 #include <QFileDialog>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QHelpEvent>
 #include <QIcon>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -20,6 +23,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QStandardItemModel>
@@ -231,7 +235,7 @@ public:
 private:
     void set_hover(const QModelIndex &index, RowAction action);
     void repaint_row(const QModelIndex &index);
-    void show_open_menu(const QRect &button, int row);
+    void show_open_menu(const QPoint &global_pos, int row);
 
     PvWindow *window;
     QPersistentModelIndex hover_index;
@@ -257,6 +261,8 @@ public:
     QLabel *hidden_label = nullptr;
     QLabel *total_label = nullptr;
     QLabel *selected_label = nullptr;
+    QLabel *empty_label = nullptr;
+    QLineEdit *search = nullptr;
     QDialog *doctor_dialog = nullptr;
     QPlainTextEdit *doctor_text = nullptr;
     QDialog *saves_dialog = nullptr;
@@ -350,25 +356,39 @@ bool NameDelegate::editorEvent(
         pressed_index = QModelIndex();
         pressed_action = RowAction::None;
         repaint_row(index);
-        if (same) show_open_menu(button, row);
+        if (same && window->table && window->table->viewport()) {
+            window->table->selectRow(row);
+            show_open_menu(window->table->viewport()->mapToGlobal(button.bottomLeft()), row);
+        }
     }
     return true;
 }
 
-void NameDelegate::show_open_menu(const QRect &button, int row) {
+void NameDelegate::show_open_menu(const QPoint &global_pos, int row) {
     QWidget *viewport = window->table ? window->table->viewport() : nullptr;
     if (!viewport) return;
     QMenu menu(viewport);
     QAction *prefix = menu.addAction(QStringLiteral("Open prefix"));
     QAction *saves = menu.addAction(QStringLiteral("View saves"));
     QAction *game = menu.addAction(QStringLiteral("Open game folder"));
-    QAction *chosen = menu.exec(viewport->mapToGlobal(button.bottomLeft()));
+    menu.addSeparator();
+    QAction *backup = menu.addAction(QStringLiteral("Backup"));
+    QAction *copy = menu.addAction(QStringLiteral("Copy App ID"));
+    QAction *remove = menu.addAction(QStringLiteral("Delete"));
+    const QString appid = window->model ? window->model->index(row, 1).data(Qt::DisplayRole).toString() : QString();
+    QAction *chosen = menu.exec(global_pos);
     if (chosen == prefix && window->host.on_open_folder) {
         window->host.on_open_folder(window->host.ctx, row);
     } else if (chosen == saves && window->host.on_open_saves) {
         window->host.on_open_saves(window->host.ctx, row);
     } else if (chosen == game && window->host.on_open_game) {
         window->host.on_open_game(window->host.ctx, row);
+    } else if (chosen == backup && window->host.on_backup) {
+        window->host.on_backup(window->host.ctx);
+    } else if (chosen == copy) {
+        if (QClipboard *clipboard = QApplication::clipboard()) clipboard->setText(appid);
+    } else if (chosen == remove && window->host.on_delete) {
+        window->host.on_delete(window->host.ctx);
     }
 }
 
@@ -404,6 +424,19 @@ bool NameDelegate::eventFilter(QObject *watched, QEvent *event) {
                 const RowMetrics metrics =
                     row_metrics(window->table->style(), window->table->font(), window->table);
                 set_hover(index, action_at(window->table->visualRect(index), metrics, pos));
+            }
+        } else if (event->type() == QEvent::Resize && window->empty_label) {
+            window->empty_label->setGeometry(viewport->rect());
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::RightButton) {
+                const QPoint pos = mouse->position().toPoint();
+                const QModelIndex index = window->table->indexAt(pos);
+                if (index.isValid()) {
+                    window->table->selectRow(index.row());
+                    show_open_menu(viewport->mapToGlobal(pos), index.row());
+                    return true;
+                }
             }
         }
     }
@@ -477,7 +510,7 @@ PvWindow::PvWindow(PvHost host) : host(host) {
     library_group->setExclusive(true);
     filter->setMenu(filter_menu);
 
-    auto *search = new QLineEdit;
+    search = new QLineEdit;
     search->setPlaceholderText(QStringLiteral("Filter by name or App ID"));
     search->setClearButtonEnabled(true);
     auto *search_row = new QHBoxLayout;
@@ -518,6 +551,18 @@ PvWindow::PvWindow(PvHost host) : host(host) {
     }
     table->horizontalHeader()->setSortIndicatorShown(true);
     table->horizontalHeader()->setSortIndicator(3, Qt::DescendingOrder);
+    if (QStandardItem *size_header = model->horizontalHeaderItem(4)) {
+        size_header->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    }
+
+    empty_label = new QLabel(QStringLiteral("No prefixes match this filter."), table->viewport());
+    empty_label->setAlignment(Qt::AlignCenter);
+    empty_label->setWordWrap(true);
+    empty_label->setAttribute(Qt::WA_TransparentForMouseEvents);
+    QPalette empty_palette = empty_label->palette();
+    empty_palette.setColor(QPalette::WindowText, empty_palette.color(QPalette::PlaceholderText));
+    empty_label->setPalette(empty_palette);
+    empty_label->hide();
 
     count_label = new QLabel;
     hidden_label = new QLabel;
@@ -678,6 +723,47 @@ PvWindow::PvWindow(PvHost host) : host(host) {
         this->host.on_backup_confirm(this->host.ctx, path.constData());
     });
 
+    const auto line_edit_focused = [] {
+        return qobject_cast<QLineEdit *>(QApplication::focusWidget()) != nullptr;
+    };
+    auto *find_shortcut = new QShortcut(QKeySequence::Find, this);
+    connect(find_shortcut, &QShortcut::activated, this, [this, line_edit_focused] {
+        if (line_edit_focused() || !search) return;
+        search->setFocus();
+        search->selectAll();
+    });
+    auto *refresh_shortcut = new QShortcut(QKeySequence::Refresh, this);
+    connect(refresh_shortcut, &QShortcut::activated, this, [this, line_edit_focused] {
+        if (line_edit_focused()) return;
+        if (this->host.on_refresh) this->host.on_refresh(this->host.ctx);
+    });
+    const auto open_current = [this, line_edit_focused] {
+        if (line_edit_focused() || !table || !this->host.on_open_folder) return;
+        const QModelIndex current = table->currentIndex();
+        if (current.isValid()) this->host.on_open_folder(this->host.ctx, current.row());
+    };
+    auto *return_shortcut = new QShortcut(QKeySequence(Qt::Key_Return), this);
+    auto *enter_shortcut = new QShortcut(QKeySequence(Qt::Key_Enter), this);
+    connect(return_shortcut, &QShortcut::activated, this, open_current);
+    connect(enter_shortcut, &QShortcut::activated, this, open_current);
+    auto *delete_shortcut = new QShortcut(QKeySequence::Delete, this);
+    connect(delete_shortcut, &QShortcut::activated, this, [this, line_edit_focused] {
+        if (line_edit_focused() || !table || !table->selectionModel()->hasSelection()) return;
+        if (this->host.on_delete) this->host.on_delete(this->host.ctx);
+    });
+    auto *escape_shortcut = new QShortcut(QKeySequence::Cancel, this);
+    escape_shortcut->setContext(Qt::ApplicationShortcut);
+    connect(escape_shortcut, &QShortcut::activated, this, [this] {
+        QDialog *dialogs[] = {doctor_dialog, saves_dialog, delete_dialog, backup_dialog};
+        for (QDialog *dialog : dialogs) {
+            if (dialog && dialog->isVisible()) {
+                dialog->hide();
+                return;
+            }
+        }
+        if (search && QApplication::focusWidget() == search) search->clear();
+    });
+
     auto *timer = new QTimer(this);
     connect(timer, &QTimer::timeout, this, [this] {
         if (this->host.on_poll) this->host.on_poll(this->host.ctx);
@@ -699,7 +785,16 @@ void PvWindow::set_rows(const PvRow *rows, size_t count, int selected) {
             item->setEditable(false);
             items.append(item);
         }
+        items[1]->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        items[4]->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         model->appendRow(items);
+    }
+    if (empty_label) {
+        empty_label->setVisible(count == 0);
+        if (count == 0 && table->viewport()) {
+            empty_label->setGeometry(table->viewport()->rect());
+            empty_label->raise();
+        }
     }
     set_actions_enabled(selected >= 0 ? 1 : 0);
     if (selected >= 0 && selected < model->rowCount()) {
